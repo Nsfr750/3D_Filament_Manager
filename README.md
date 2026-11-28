@@ -7,7 +7,7 @@ A desktop application for managing your 3D printing filament inventory. Keep tra
 ## ✨ Features
 
 * **🌐 Multi-Language Support**: Available in English and Italian
-* **🎨 Modern UI**: Clean interface with emoji icons and theme support (light/dark mode)
+* **🎨 Modern UI**: Qt (PySide6) interface with theme support (light/dark mode)
 * **📊 Comprehensive Filament Management**:
   * Store detailed filament information (brand, material, color, diameter, etc.)
   * Track filament usage and remaining quantity
@@ -18,10 +18,17 @@ A desktop application for managing your 3D printing filament inventory. Keep tra
 * **⚙️ Slicer Integration**:
   * Save and manage slicer profiles (Cura, PrusaSlicer, eQuidiSlicer)
   * Custom print profiles for different printers
+* **📈 Inventory Dashboard**:
+  * Usage and price statistics with trend predictions
+  * Cost-per-print estimation
+  * Low-stock alerts with a configurable threshold
+* **↩️ Undo/Redo**: Full undo/redo for add, edit, delete and batch operations
+* **🖼️ Filament Images**: Attach images to spools with lazy loading and drag & drop
 * **🔍 Advanced Search & Filtering**:
   * Search by any filament property
   * Sort by any column
   * Filter by material type, color, or custom tags
+  * Customizable, hideable columns and batch editing
 * **📂 Import/Export**:
   * Backup and restore your filament library
   * Share profiles with others
@@ -33,11 +40,14 @@ A desktop application for managing your 3D printing filament inventory. Keep tra
 
 ## 🚀 Requirements
 
-* Python 3.8+
+* Python 3.9+
 * Required packages (automatically installed):
+  * `PySide6` - Qt-based graphical user interface
   * `lxml` - Fast XML processing
-  * `pillow` - Image processing for icons
+  * `wand` - Image processing via ImageMagick (no PIL/Pillow)
   * `matplotlib` - Data visualization for price analysis
+  * `python-barcode` + `qrcode` - Barcode generation and QR codes
+  * `pyzbar` - Barcode scanning (optional, requires the zbar library)
 
 ## 🛠️ Installation
 
@@ -125,7 +135,7 @@ If you find this project useful, consider supporting its development:
 ## 📞 Contact
 
 * GitHub: [@Nsfr750](https://github.com/Nsfr750)
-* Email: nsfr750@yandex.com
+* Email: [Info](mailto:info@tuxxle.org)
 
 ---
 

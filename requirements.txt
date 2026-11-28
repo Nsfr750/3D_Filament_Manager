@@ -1,7 +1,8 @@
 # Core dependencies
 lxml>=4.9.0
 
-# GUI and Image Processing
+# GUI (Qt) and Image Processing
+PySide6>=6.5.0
 Wand==0.6.11
 
 # Data Processing and Utilities
@@ -22,6 +23,7 @@ python-dateutil>=2.8.2
 pytest>=7.4.0
 pytest-cov>=4.1.0
 pytest-mock>=3.10.0
+pytest-qt>=4.2.0
 
 # Development Tools
 Nuitka==2.8.4

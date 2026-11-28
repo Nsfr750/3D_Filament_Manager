@@ -1,542 +1,417 @@
 """
-Price Tracker Dialog
+Price Tracker Dialog (PySide6)
 
 This module provides a dialog for tracking filament prices over time.
 """
-import tkinter as tk
-from tkinter import ttk
-from typing import Dict, List, Optional, Tuple
-from datetime import datetime
 import json
-import os
+from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Dict, Optional
 
-class PriceTrackerDialog(tk.Toplevel):
+from PySide6.QtCore import Qt
+from PySide6.QtWidgets import (
+    QDialog, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLabel,
+    QLineEdit, QMessageBox, QPlainTextEdit, QPushButton, QRadioButton,
+    QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+)
+
+
+class PriceTrackerDialog(QDialog):
     """
     A dialog for tracking filament prices over time.
-    
+
     This dialog provides functionality for:
     - Viewing price history for filaments
     - Adding new price entries
     - Analyzing price trends
     - Setting price alerts
     """
-    
+
     def __init__(self, parent, filament_data: Optional[Dict] = None):
         """
         Initialize the PriceTrackerDialog.
-        
+
         Args:
-            parent: The parent Tkinter window
+            parent: The parent widget
             filament_data: Optional dictionary containing filament data
         """
         super().__init__(parent)
-        self.transient(parent)
-        self.title("Filament Price Tracker")
         self.parent = parent
         self.filament_data = filament_data or {}
         self.price_history = self._load_price_history()
-        
-        # Dialog properties
-        self.geometry("800x600")
-        self.resizable(True, True)
-        
-        # Create UI elements
+
+        self.setWindowTitle("Filament Price Tracker")
+        self.setModal(True)
+        self.resize(800, 600)
+
         self._create_widgets()
         self._update_display()
-        
-        # Center the dialog
-        self._center_on_parent()
-        
-        # Make the dialog modal
-        self.grab_set()
-    
+        self.exec()
+
     def _create_widgets(self):
         """Create and arrange the dialog widgets."""
-        # Main container with notebook for tabs
-        self.notebook = ttk.Notebook(self)
-        self.notebook.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-        
+        layout = QVBoxLayout(self)
+
+        self.notebook = QTabWidget(self)
+        layout.addWidget(self.notebook, 1)
+
         # Price History Tab
-        self.history_frame = ttk.Frame(self.notebook, padding=10)
-        self.notebook.add(self.history_frame, text="Price History")
+        self.history_tab = QWidget(self.notebook)
+        self.notebook.addTab(self.history_tab, "Price History")
         self._create_history_tab()
-        
+
         # Add Price Tab
-        self.add_frame = ttk.Frame(self.notebook, padding=10)
-        self.notebook.add(self.add_frame, text="Add Price")
+        self.add_tab = QWidget(self.notebook)
+        self.notebook.addTab(self.add_tab, "Add Price")
         self._create_add_tab()
-        
+
         # Analysis Tab
-        self.analysis_frame = ttk.Frame(self.notebook, padding=10)
-        self.notebook.add(self.analysis_frame, text="Price Analysis")
+        self.analysis_tab = QWidget(self.notebook)
+        self.notebook.addTab(self.analysis_tab, "Price Analysis")
         self._create_analysis_tab()
-        
-        # Close button
-        btn_frame = ttk.Frame(self)
-        btn_frame.pack(fill=tk.X, padx=10, pady=(0, 10))
-        
-        close_btn = ttk.Button(
-            btn_frame,
-            text="Close",
-            command=self.destroy
-        )
-        close_btn.pack(side=tk.RIGHT)
-    
+
+        # Close button (bottom right, red with white text)
+        btn_row = QHBoxLayout()
+        btn_row.addStretch(1)
+        close_btn = QPushButton("Close", self, clicked=self.accept)
+        close_btn.setObjectName('redButton')
+        btn_row.addWidget(close_btn)
+        layout.addLayout(btn_row)
+
     def _create_history_tab(self):
         """Create the price history tab."""
-        # Treeview for price history
-        columns = ("date", "price", "currency", "vendor", "notes")
-        self.history_tree = ttk.Treeview(
-            self.history_frame,
-            columns=columns,
-            show="headings",
-            selectmode="browse"
-        )
-        
-        # Configure columns
-        self.history_tree.heading("date", text="Date")
-        self.history_tree.heading("price", text="Price")
-        self.history_tree.heading("currency", text="Currency")
-        self.history_tree.heading("vendor", text="Vendor")
-        self.history_tree.heading("notes", text="Notes")
-        
-        # Set column widths
-        self.history_tree.column("date", width=120)
-        self.history_tree.column("price", width=80, anchor=tk.E)
-        self.history_tree.column("currency", width=80)
-        self.history_tree.column("vendor", width=150)
-        self.history_tree.column("notes", width=200)
-        
-        # Add scrollbars
-        y_scroll = ttk.Scrollbar(
-            self.history_frame,
-            orient=tk.VERTICAL,
-            command=self.history_tree.yview
-        )
-        x_scroll = ttk.Scrollbar(
-            self.history_frame,
-            orient=tk.HORIZONTAL,
-            command=self.history_tree.xview
-        )
-        self.history_tree.configure(yscrollcommand=y_scroll.set, xscrollcommand=x_scroll.set)
-        
-        # Grid layout
-        self.history_tree.grid(row=0, column=0, sticky="nsew")
-        y_scroll.grid(row=0, column=1, sticky="ns")
-        x_scroll.grid(row=1, column=0, sticky="ew")
-        
-        # Configure grid weights
-        self.history_frame.rowconfigure(0, weight=1)
-        self.history_frame.columnconfigure(0, weight=1)
-    
+        layout = QVBoxLayout(self.history_tab)
+
+        self.history_table = QTableWidget(0, 5, self.history_tab)
+        self.history_table.setHorizontalHeaderLabels(
+            ["Date", "Price", "Currency", "Vendor", "Notes"])
+        self.history_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.history_table.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.history_table.verticalHeader().setVisible(False)
+        self.history_table.setColumnWidth(0, 120)
+        self.history_table.setColumnWidth(1, 80)
+        self.history_table.setColumnWidth(2, 80)
+        self.history_table.setColumnWidth(3, 150)
+        self.history_table.horizontalHeader().setStretchLastSection(True)
+        layout.addWidget(self.history_table)
+
     def _create_add_tab(self):
         """Create the add price tab."""
-        # Form fields
-        fields = [
-            ("Price:", "price"),
-            ("Currency:", "currency"),
-            ("Vendor:", "vendor"),
-            ("Notes:", "notes")
-        ]
-        
+        layout = QVBoxLayout(self.add_tab)
+        form = QFormLayout()
+
         self.entry_vars = {}
-        
-        # Create form
-        for i, (label, field) in enumerate(fields):
-            # Label
-            ttk.Label(
-                self.add_frame,
-                text=label
-            ).grid(row=i, column=0, padx=5, pady=5, sticky=tk.E)
-            
-            # Entry
-            if field == "notes":
-                entry = tk.Text(self.add_frame, width=40, height=4)
-                entry.grid(row=i, column=1, padx=5, pady=5, sticky="nsew")
-                self.entry_vars[field] = entry
-            else:
-                var = tk.StringVar()
-                entry = ttk.Entry(self.add_frame, textvariable=var, width=40)
-                entry.grid(row=i, column=1, padx=5, pady=5, sticky="ew")
-                self.entry_vars[field] = var
-                
-                # Set default currency
-                if field == "currency":
-                    var.set("EUR")  # Default to Euros
-        
-        # Add button
-        add_btn = ttk.Button(
-            self.add_frame,
-            text="Add Price Entry",
-            command=self._add_price_entry
-        )
-        add_btn.grid(row=len(fields), column=0, columnspan=2, pady=10)
-        
-        # Configure grid weights
-        self.add_frame.columnconfigure(1, weight=1)
-        self.add_frame.rowconfigure(len(fields), weight=1)
-    
+        for label, field in (("Price:", "price"), ("Currency:", "currency"),
+                             ("Vendor:", "vendor")):
+            entry = QLineEdit(self.add_tab)
+            form.addRow(label, entry)
+            self.entry_vars[field] = entry
+
+        self.entry_vars["currency"].setText("EUR")
+
+        self.notes_edit = QPlainTextEdit(self.add_tab)
+        self.notes_edit.setMaximumHeight(80)
+        form.addRow("Notes:", self.notes_edit)
+        layout.addLayout(form)
+
+        layout.addWidget(QPushButton(
+            "Add Price Entry", self.add_tab, clicked=self._add_price_entry))
+        layout.addStretch(1)
+
     def _create_analysis_tab(self):
-        """Create the price analysis tab with price visualization and statistics."""
-        # Main container with analysis components
-        container = ttk.Frame(self.analysis_frame)
-        container.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
-        
+        """Create the price analysis tab with visualization and statistics."""
+        layout = QVBoxLayout(self.analysis_tab)
+
         # Analysis controls frame
-        controls_frame = ttk.LabelFrame(container, text="Analysis Options", padding=10)
-        controls_frame.pack(fill=tk.X, pady=(0, 10))
-        
+        controls_group = QGroupBox("Analysis Options", self.analysis_tab)
+        controls = QGridLayout(controls_group)
+
         # Time range selection
-        ttk.Label(controls_frame, text="Time Range:").grid(row=0, column=0, padx=5, pady=5, sticky=tk.W)
-        self.time_range_var = tk.StringVar(value="6m")
-        time_ranges = [
-            ("1 Month", "1m"),
-            ("3 Months", "3m"),
-            ("6 Months", "6m"),
-            ("1 Year", "1y"),
-            ("All Time", "all")
-        ]
-        
+        controls.addWidget(QLabel("Time Range:"), 0, 0)
+        self.time_range = "6m"
+        self._range_buttons = {}
+        time_ranges = [("1 Month", "1m"), ("3 Months", "3m"),
+                       ("6 Months", "6m"), ("1 Year", "1y"),
+                       ("All Time", "all")]
         for i, (text, value) in enumerate(time_ranges):
-            rb = ttk.Radiobutton(
-                controls_frame,
-                text=text,
-                variable=self.time_range_var,
-                value=value,
-                command=self._update_analysis
-            )
-            rb.grid(row=0, column=i+1, padx=5, pady=2)
-        
+            rb = QRadioButton(text, controls_group)
+            rb.setChecked(value == self.time_range)
+            rb.toggled.connect(
+                lambda checked, v=value: self._set_range(v, checked))
+            controls.addWidget(rb, 0, i + 1)
+            self._range_buttons[value] = rb
+
         # Analysis type selection
-        ttk.Label(controls_frame, text="View:").grid(row=1, column=0, padx=5, pady=5, sticky=tk.W)
-        self.analysis_type_var = tk.StringVar(value="trend")
-        analysis_types = [
-            ("Price Trend", "trend"),
-            ("Price Distribution", "distribution"),
-            ("Vendor Comparison", "vendor")
-        ]
-        
+        controls.addWidget(QLabel("View:"), 1, 0)
+        self.analysis_type = "trend"
+        analysis_types = [("Price Trend", "trend"),
+                          ("Price Distribution", "distribution"),
+                          ("Vendor Comparison", "vendor")]
         for i, (text, value) in enumerate(analysis_types):
-            rb = ttk.Radiobutton(
-                controls_frame,
-                text=text,
-                variable=self.analysis_type_var,
-                value=value,
-                command=self._update_analysis
-            )
-            rb.grid(row=1, column=i+1, padx=5, pady=2, sticky=tk.W)
-        
+            rb = QRadioButton(text, controls_group)
+            rb.setChecked(value == self.analysis_type)
+            rb.toggled.connect(
+                lambda checked, v=value: self._set_analysis(v, checked))
+            controls.addWidget(rb, 1, i + 1)
+        layout.addWidget(controls_group)
+
         # Canvas for matplotlib figure
-        self.analysis_canvas_frame = ttk.Frame(container)
-        self.analysis_canvas_frame.pack(fill=tk.BOTH, expand=True)
-        
+        self.analysis_canvas_frame = QWidget(self.analysis_tab)
+        self._canvas_layout = QVBoxLayout(self.analysis_canvas_frame)
+        self._canvas_layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.analysis_canvas_frame, 1)
+
         # Statistics frame
-        stats_frame = ttk.LabelFrame(container, text="Price Statistics", padding=10)
-        stats_frame.pack(fill=tk.X, pady=(10, 0))
-        
-        # Statistics labels
-        self.stats_vars = {
-            'min': tk.StringVar(value="Min: N/A"),
-            'max': tk.StringVar(value="Max: N/A"),
-            'avg': tk.StringVar(value="Average: N/A"),
-            'last': tk.StringVar(value="Last Price: N/A"),
-            'trend': tk.StringVar(value="30-Day Trend: N/A")
-        }
-        
-        for i, (text, var) in enumerate(self.stats_vars.items()):
-            ttk.Label(
-                stats_frame,
-                textvariable=var,
-                font=('TkDefaultFont', 9, 'bold')
-            ).grid(row=0, column=i, padx=10, pady=5, sticky=tk.W)
-        
+        stats_group = QGroupBox("Price Statistics", self.analysis_tab)
+        stats_layout = QHBoxLayout(stats_group)
+        self.stats_labels = {}
+        for key, default in (('min', "Min: N/A"), ('max', "Max: N/A"),
+                             ('avg', "Average: N/A"),
+                             ('last', "Last Price: N/A"),
+                             ('trend', "30-Day Trend: N/A")):
+            label = QLabel(default, stats_group)
+            font = label.font()
+            font.setBold(True)
+            label.setFont(font)
+            stats_layout.addWidget(label)
+            self.stats_labels[key] = label
+        layout.addWidget(stats_group)
+
         # Initialize matplotlib figure
         self._init_plot()
-        
-        # Initial analysis update
         self._update_analysis()
-    
+
+    def _set_range(self, value: str, checked: bool) -> None:
+        """Handle time-range radio button changes."""
+        if checked:
+            self.time_range = value
+            self._update_analysis()
+
+    def _set_analysis(self, value: str, checked: bool) -> None:
+        """Handle analysis-type radio button changes."""
+        if checked:
+            self.analysis_type = value
+            self._update_analysis()
+
     def _init_plot(self):
         """Initialize the matplotlib plot."""
         try:
-            import matplotlib
-            matplotlib.use('TkAgg')
-            from matplotlib.backends.backend_tkagg import FigureCanvasTkAgg
+            from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg
             from matplotlib.figure import Figure
-            
-            # Create figure and axis
+
             self.fig = Figure(figsize=(8, 4), dpi=100)
             self.ax = self.fig.add_subplot(111)
-            
-            # Create canvas
-            self.canvas = FigureCanvasTkAgg(self.fig, master=self.analysis_canvas_frame)
-            self.canvas_widget = self.canvas.get_tk_widget()
-            self.canvas_widget.pack(fill=tk.BOTH, expand=True)
-            
-            # Initial empty plot
+            self.canvas = FigureCanvasQTAgg(self.fig)
+            self._canvas_layout.addWidget(self.canvas)
+
             self.ax.set_title("Price Trend")
             self.ax.set_xlabel("Date")
             self.ax.set_ylabel("Price")
             self.ax.grid(True)
-            
+
         except ImportError:
-            ttk.Label(
-                self.analysis_canvas_frame,
-                text="Matplotlib is required for price analysis.\nPlease install it with: pip install matplotlib",
-                justify=tk.CENTER,
-                foreground="red"
-            ).pack(expand=True)
-    
+            error_label = QLabel(
+                "Matplotlib is required for price analysis.\n"
+                "Please install it with: pip install matplotlib",
+                self.analysis_canvas_frame)
+            error_label.setAlignment(Qt.AlignCenter)
+            error_label.setStyleSheet("color: red;")
+            self._canvas_layout.addWidget(error_label)
+
     def _update_analysis(self):
         """Update the analysis based on current selections."""
         if not hasattr(self, 'fig') or not hasattr(self, 'ax'):
             return
-            
-        # Clear previous plot
+
         self.ax.clear()
-        
-        # Get filtered price history
+
         prices = self._get_filtered_prices()
-        
+
         if not prices:
-            self.ax.text(0.5, 0.5, 'No price data available', 
-                        horizontalalignment='center',
-                        verticalalignment='center',
-                        transform=self.ax.transAxes)
+            self.ax.text(0.5, 0.5, 'No price data available',
+                         horizontalalignment='center',
+                         verticalalignment='center',
+                         transform=self.ax.transAxes)
             self.canvas.draw()
             return
-        
-        # Update statistics
+
         self._update_statistics(prices)
-        
-        # Update plot based on analysis type
-        analysis_type = self.analysis_type_var.get()
-        
-        if analysis_type == "trend":
+
+        if self.analysis_type == "trend":
             self._plot_price_trend(prices)
-        elif analysis_type == "distribution":
+        elif self.analysis_type == "distribution":
             self._plot_price_distribution(prices)
-        elif analysis_type == "vendor":
+        elif self.analysis_type == "vendor":
             self._plot_vendor_comparison(prices)
-        
-        # Redraw canvas
+
         self.fig.tight_layout()
         self.canvas.draw()
-    
+
     def _get_filtered_prices(self):
         """Get price history filtered by selected time range."""
         if not self.price_history:
             return []
-            
-        # Get current filament's price history
+
         filament_id = self._get_filament_id()
         if filament_id not in self.price_history:
             return []
-            
+
         prices = self.price_history[filament_id]
-        
-        # Apply time range filter
-        time_range = self.time_range_var.get()
-        if time_range == "all":
+
+        if self.time_range == "all":
             return prices
-            
-        from datetime import datetime, timedelta
-        
+
         now = datetime.now()
-        if time_range == "1m":
-            cutoff = now - timedelta(days=30)
-        elif time_range == "3m":
-            cutoff = now - timedelta(days=90)
-        elif time_range == "6m":
-            cutoff = now - timedelta(days=180)
-        elif time_range == "1y":
-            cutoff = now - timedelta(days=365)
-        else:
+        days = {"1m": 30, "3m": 90, "6m": 180, "1y": 365}.get(self.time_range)
+        if days is None:
             return prices
-        
-        return [p for p in prices if datetime.strptime(p['date'], '%Y-%m-%d %H:%M') >= cutoff]
-    
+        cutoff = now - timedelta(days=days)
+        return [p for p in prices
+                if datetime.strptime(p['date'], '%Y-%m-%d %H:%M') >= cutoff]
+
     def _update_statistics(self, prices):
         """Update the statistics display."""
         if not prices:
             return
-            
-        # Calculate statistics
+
         price_values = [p['price'] for p in prices]
         min_price = min(price_values)
         max_price = max(price_values)
         avg_price = sum(price_values) / len(price_values)
         last_price = prices[-1]['price']
-        
-        # Calculate 30-day trend if we have enough data
+        currency = prices[0].get('currency', '')
+
         trend = "N/A"
         if len(prices) > 1:
-            from datetime import datetime, timedelta
             thirty_days_ago = datetime.now() - timedelta(days=30)
-            recent_prices = [p for p in prices 
-                           if datetime.strptime(p['date'], '%Y-%m-%d %H:%M') >= thirty_days_ago]
-            
+            recent_prices = [
+                p for p in prices
+                if datetime.strptime(p['date'], '%Y-%m-%d %H:%M')
+                >= thirty_days_ago]
             if len(recent_prices) > 1:
                 first = recent_prices[0]['price']
                 last = recent_prices[-1]['price']
                 change = ((last - first) / first) * 100
                 trend = f"{'↑' if change >= 0 else '↓'} {abs(change):.1f}%"
-        
-        # Update UI
-        self.stats_vars['min'].set(f"Min: {min_price:.2f} {prices[0].get('currency', '')}")
-        self.stats_vars['max'].set(f"Max: {max_price:.2f} {prices[0].get('currency', '')}")
-        self.stats_vars['avg'].set(f"Avg: {avg_price:.2f} {prices[0].get('currency', '')}")
-        self.stats_vars['last'].set(f"Last: {last_price:.2f} {prices[0].get('currency', '')}")
-        self.stats_vars['trend'].set(f"30-Day Trend: {trend}")
-    
+
+        self.stats_labels['min'].setText(f"Min: {min_price:.2f} {currency}")
+        self.stats_labels['max'].setText(f"Max: {max_price:.2f} {currency}")
+        self.stats_labels['avg'].setText(f"Avg: {avg_price:.2f} {currency}")
+        self.stats_labels['last'].setText(f"Last: {last_price:.2f} {currency}")
+        self.stats_labels['trend'].setText(f"30-Day Trend: {trend}")
+
     def _plot_price_trend(self, prices):
         """Plot price trend over time."""
-        from datetime import datetime
-        
-        # Prepare data
         dates = [datetime.strptime(p['date'], '%Y-%m-%d %H:%M') for p in prices]
         price_values = [p['price'] for p in prices]
-        
-        # Plot
-        self.ax.plot(dates, price_values, 'b-', marker='o', markersize=4, linewidth=2)
+
+        self.ax.plot(dates, price_values, 'b-', marker='o', markersize=4,
+                     linewidth=2)
         self.ax.set_title("Price Trend Over Time")
         self.ax.set_xlabel("Date")
         self.ax.set_ylabel(f"Price ({prices[0].get('currency', '')})")
         self.ax.grid(True)
-        
-        # Format x-axis dates
         self.fig.autofmt_xdate()
-    
+
     def _plot_price_distribution(self, prices):
         """Plot price distribution histogram."""
         price_values = [p['price'] for p in prices]
-        
-        # Plot histogram
-        self.ax.hist(price_values, bins=10, alpha=0.7, color='skyblue', edgecolor='black')
+
+        self.ax.hist(price_values, bins=10, alpha=0.7, color='skyblue',
+                     edgecolor='black')
         self.ax.set_title("Price Distribution")
         self.ax.set_xlabel(f"Price ({prices[0].get('currency', '')})")
         self.ax.set_ylabel("Frequency")
         self.ax.grid(True)
-    
+
     def _plot_vendor_comparison(self, prices):
         """Plot price comparison by vendor."""
         from collections import defaultdict
-        
-        # Group prices by vendor
+
         vendor_prices = defaultdict(list)
         for p in prices:
-            vendor = p.get('vendor', 'Unknown')
-            vendor_prices[vendor].append(p['price'])
-        
+            vendor_prices[p.get('vendor', 'Unknown')].append(p['price'])
         if not vendor_prices:
             return
-        
-        # Calculate average price per vendor
-        vendors = []
-        avg_prices = []
-        
+
+        vendors, avg_prices = [], []
         for vendor, vendor_data in vendor_prices.items():
             vendors.append(vendor)
             avg_prices.append(sum(vendor_data) / len(vendor_data))
-        
-        # Sort by average price
+
         sorted_data = sorted(zip(avg_prices, vendors))
         avg_prices, vendors = zip(*sorted_data)
-        
-        # Create bar chart
+
         y_pos = range(len(vendors))
         self.ax.barh(y_pos, avg_prices, color='skyblue', alpha=0.7)
         self.ax.set_yticks(y_pos)
         self.ax.set_yticklabels(vendors)
         self.ax.set_title("Average Price by Vendor")
-        # Get currency from the first price entry in the original prices list
-        currency = self.price_history[self._get_filament_id()][0].get('currency', '') if self.price_history.get(self._get_filament_id()) else ''
+        currency = (prices[0].get('currency', '') if prices else '')
         self.ax.set_xlabel(f"Average Price ({currency})")
         self.ax.grid(True, axis='x')
-    
+
     def _add_price_entry(self):
         """Add a new price entry to the history."""
         try:
-            # Get values from form
-            price = float(self.entry_vars["price"].get())
-            currency = self.entry_vars["currency"].get().strip()
-            vendor = self.entry_vars["vendor"].get().strip()
-            notes = self.entry_vars["notes"].get("1.0", tk.END).strip()
-            
-            # Create entry
             entry = {
                 "date": datetime.now().strftime("%Y-%m-%d %H:%M"),
-                "price": price,
-                "currency": currency,
-                "vendor": vendor,
-                "notes": notes
+                "price": float(self.entry_vars["price"].text()),
+                "currency": self.entry_vars["currency"].text().strip(),
+                "vendor": self.entry_vars["vendor"].text().strip(),
+                "notes": self.notes_edit.toPlainText().strip(),
             }
-            
-            # Add to history
+
             filament_id = self._get_filament_id()
-            if filament_id not in self.price_history:
-                self.price_history[filament_id] = []
-            self.price_history[filament_id].append(entry)
-            
-            # Save to file
+            self.price_history.setdefault(filament_id, []).append(entry)
             self._save_price_history()
-            
-            # Update display
             self._update_display()
-            
-            # Clear form
-            if "notes" in self.entry_vars:
-                self.entry_vars["notes"].delete("1.0", tk.END)
-            
-            # Switch to history tab
-            self.notebook.select(0)
-            
+            self.notes_edit.clear()
+            self.notebook.setCurrentIndex(0)
+
         except ValueError as e:
-            messagebox.showerror("Error", f"Invalid price: {str(e)}")
-    
+            QMessageBox.critical(self, "Error", f"Invalid price: {str(e)}")
+
     def _update_display(self):
         """Update the price history display."""
-        # Clear existing items
-        for item in self.history_tree.get_children():
-            self.history_tree.delete(item)
-        
-        # Add items from history
+        self.history_table.setRowCount(0)
+
         filament_id = self._get_filament_id()
-        if filament_id in self.price_history:
-            for entry in self.price_history[filament_id]:
-                self.history_tree.insert("", tk.END, values=(
+        entries = self.price_history.get(filament_id, [])
+        self.history_table.setRowCount(len(entries))
+        for row, entry in enumerate(entries):
+            for col, text in enumerate((
                     entry.get("date", ""),
                     f"{entry.get('price', 0):.2f}",
                     entry.get("currency", ""),
                     entry.get("vendor", ""),
-                    entry.get("notes", "")
-                ))
-    
+                    entry.get("notes", ""))):
+                self.history_table.setItem(row, col, QTableWidgetItem(text))
+
     def _get_filament_id(self) -> str:
         """Get a unique ID for the current filament."""
         if not self.filament_data:
             return "default"
-        
-        # Create an ID from the filament's properties
-        return f"{self.filament_data.get('brand', '')}_{self.filament_data.get('material', '')}_{self.filament_data.get('color', '')}"
-    
+
+        return (f"{self.filament_data.get('brand', '')}_"
+                f"{self.filament_data.get('material', '')}_"
+                f"{self.filament_data.get('color', '')}")
+
     def _load_price_history(self) -> Dict:
         """Load price history from file."""
         history_file = self._get_history_file()
         if not history_file.exists():
             return {}
-            
+
         try:
             with open(history_file, 'r') as f:
                 return json.load(f)
         except Exception as e:
-            messagebox.sharning(
-                "Warning",
-                f"Could not load price history: {str(e)}"
-            )
+            QMessageBox.warning(
+                self, "Warning",
+                f"Could not load price history: {str(e)}")
             return {}
-    
+
     def _save_price_history(self):
         """Save price history to file."""
         history_file = self._get_history_file()
@@ -544,29 +419,12 @@ class PriceTrackerDialog(tk.Toplevel):
             with open(history_file, 'w') as f:
                 json.dump(self.price_history, f, indent=2)
         except Exception as e:
-            messagebox.showerror(
-                "Error",
-                f"Could not save price history: {str(e)}"
-            )
-    
+            QMessageBox.critical(
+                self, "Error",
+                f"Could not save price history: {str(e)}")
+
     def _get_history_file(self) -> Path:
         """Get the path to the price history file."""
         data_dir = Path.home() / ".3d_filament_manager"
         data_dir.mkdir(exist_ok=True)
         return data_dir / "price_history.json"
-    
-    def _center_on_parent(self):
-        """Center the dialog on the parent window."""
-        self.update_idletasks()
-        parent_x = self.parent.winfo_x()
-        parent_y = self.parent.winfo_y()
-        parent_width = self.parent.winfo_width()
-        parent_height = self.parent.winfo_height()
-        
-        dialog_width = self.winfo_width()
-        dialog_height = self.winfo_height()
-        
-        x = parent_x + (parent_width - dialog_width) // 2
-        y = parent_y + (parent_height - dialog_height) // 2
-        
-        self.geometry(f"+{x}+{y}")

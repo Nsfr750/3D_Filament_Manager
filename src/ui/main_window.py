@@ -1,477 +1,613 @@
-import tkinter as tk
-from tkinter import ttk
-from typing import Dict, Any, List, Optional
-import tkinter.font as tkFont
+"""
+Main window of the 3D Filament Manager application (PySide6).
+
+Provides the filament list with search, sortable and customizable columns,
+a tabbed details panel, filament image display with native Qt drag & drop,
+and a status bar. It coordinates with the controller for all data
+operations.
+"""
+from typing import Any, Dict, List, Optional
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import (
+    QAction, QActionGroup, QColor, QFont, QFontMetrics, QPixmap,
+)
+from PySide6.QtWidgets import (
+    QApplication, QHBoxLayout, QLabel, QLineEdit, QMainWindow,
+    QPushButton, QSizePolicy, QSplitter, QTableWidget, QTableWidgetItem,
+    QTabWidget, QTextBrowser, QVBoxLayout, QWidget,
+)
 
 from src.ui.lang import tr, get_available_languages, get_language
 
+# All columns available in the filament list.
+# (column id, translation key, data field, kind)
+ALL_COLUMNS = [
+    ('filename', 'col_filename', 'filename', 'text'),
+    ('brand', 'col_brand', 'brand', 'text'),
+    ('material', 'col_material', 'material', 'text'),
+    ('color', 'col_color', 'color', 'text'),
+    ('remaining', 'col_remaining', 'remaining_quantity', 'grams'),
+    ('diameter', 'col_diameter', 'diameter', 'float2'),
+    ('density', 'col_density', 'density', 'float2'),
+    ('initial_qty', 'col_initial_qty', 'initial_quantity', 'grams'),
+    ('cost_per_kg', 'col_cost', 'cost_per_kg', 'money'),
+    ('vendor', 'col_vendor', 'vendor', 'text'),
+]
 
-class MainWindow(ttk.Frame):
+DEFAULT_VISIBLE_COLUMNS = ['filename', 'brand', 'material', 'color', 'remaining']
+
+# Maximum number of rows measured when auto-sizing columns (performance)
+_COLUMN_MEASURE_SAMPLE = 200
+
+_LOW_STOCK_COLOR = QColor('#e53935')
+
+
+def _to_float(value: Any, default: float = 0.0) -> float:
+    """Safely convert a value to float."""
+    try:
+        return float(value)
+    except (ValueError, TypeError):
+        return default
+
+
+def format_column_value(data: Dict[str, Any], data_key: str, kind: str) -> str:
+    """Format a filament data value for display in a table column."""
+    if data_key == 'filename':
+        return str(data.get('filename', ''))
+    raw = data.get(data_key)
+    if kind == 'grams':
+        return f"{_to_float(raw):.1f} g"
+    if kind == 'money':
+        return f"€{_to_float(raw):.2f}" if raw not in (None, '') else tr('not_available')
+    if kind == 'float2':
+        return f"{_to_float(raw):.2f}"
+    return str(raw) if raw not in (None, '') else ''
+
+
+def sort_key_for_column(data: Dict[str, Any], filename: str, col_id: str):
+    """Return the sort key for a filament row under the given column."""
+    for cid, _trk, data_key, kind in ALL_COLUMNS:
+        if cid == col_id:
+            if data_key == 'filename':
+                return filename.lower()
+            if kind == 'text':
+                return str(data.get(data_key, '') or '').lower()
+            return _to_float(data.get(data_key))
+    return filename.lower()
+
+
+class ImageDropLabel(QLabel):
+    """QLabel that accepts dropped image files and forwards them to a callback."""
+
+    def __init__(self, on_dropped, parent=None):
+        super().__init__(parent)
+        self._on_dropped = on_dropped
+        self.setAlignment(Qt.AlignCenter)
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event) -> None:
+        """Accept drags that carry file URLs."""
+        if event.mimeData().hasUrls():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event) -> None:
+        """Forward the first dropped local file to the controller."""
+        urls = event.mimeData().urls()
+        if urls and urls[0].isLocalFile():
+            self._on_dropped(urls[0].toLocalFile())
+            event.acceptProposedAction()
+
+
+class MainWindow(QMainWindow):
     """
     The main window of the 3D Filament Manager application.
-    
-    This class handles the main user interface including the filament list, search,
-    and detailed filament information display. It coordinates with the controller
-    for data operations and updates the UI accordingly.
-    
+
+    This class handles the main user interface including the filament list,
+    search, and detailed filament information display. It coordinates with
+    the controller for data operations and updates the UI accordingly.
+
     Attributes:
-        parent: The parent Tkinter widget.
         controller: The application controller handling business logic.
-        columns: Tuple of column names for the filament list.
-        sort_by: Current column to sort by.
+        sort_by: Current column id to sort by.
         sort_order: Current sort order ('asc' or 'desc').
-        lang_var: Tkinter variable for the selected language.
-        loading_frame: Frame for the loading indicator.
-        loading_label: Label showing loading message.
     """
 
     def __init__(self, parent, controller):
         super().__init__(parent)
         self.parent = parent
         self.controller = controller
-        self.columns = ("Filename", "Brand", "Material", "Color", "Remaining")
         self.sort_by = 'brand'  # Default sort column
         self.sort_order = 'asc'  # Default sort order
-        self.lang_var = tk.StringVar(value=get_language())
 
-        # Initialize loading indicator
-        self.loading_frame = None
-        self.loading_label = None
-        
+        self.setWindowTitle(tr('title'))
+        self.resize(1024, 640)
+
+        # Filament image (kept as attribute to avoid garbage collection)
+        self._filament_photo: Optional[QPixmap] = None
+        self._current_filename: Optional[str] = None
+        self._busy_cursor = 0
+
         self._create_menu()
         self.setup_ui()
 
+    # ------------------------------------------------------------------
+    # Column handling
+    # ------------------------------------------------------------------
+    @property
+    def columns(self) -> List[str]:
+        """Return the ids of the currently visible columns."""
+        visible = self.controller.get_visible_columns()
+        valid = [c for c in visible if any(cid == c for cid, *_ in ALL_COLUMNS)]
+        return valid or DEFAULT_VISIBLE_COLUMNS
+
+    def apply_visible_columns(self) -> None:
+        """Apply the controller's visible-column selection to the table."""
+        visible = set(self.columns)
+        for i, (cid, _tr_key, _dk, _kind) in enumerate(ALL_COLUMNS):
+            self.filament_list.setColumnHidden(i, cid not in visible)
+
+    # ------------------------------------------------------------------
+    # Loading indicator
+    # ------------------------------------------------------------------
     def show_loading(self, show: bool, message: str = "Loading...") -> None:
-        """Show or hide the loading indicator.
-        
+        """
+        Show or hide the loading indicator.
+
+        Displays a wait cursor and a status-bar message while data loads.
+
         Args:
-            show: Whether to show the loading indicator
-            message: Optional message to display while loading
+            show: Whether to show the loading indicator.
+            message: Optional message to display while loading.
         """
         if show:
-            if not self.loading_frame:
-                # Create loading frame
-                self.loading_frame = ttk.Frame(self.parent, style='Loading.TFrame')
-                self.loading_frame.place(relx=0.5, rely=0.5, anchor='center')
-                
-                # Add loading label
-                self.loading_label = ttk.Label(
-                    self.loading_frame,
-                    text=message,
-                    font=('Arial', 10, 'bold'),
-                    style='Loading.TLabel'
-                )
-                self.loading_label.pack(pady=10)
-                
-                # Add progress bar
-                self.progress = ttk.Progressbar(
-                    self.loading_frame,
-                    mode='indeterminate',
-                    length=200
-                )
-                self.progress.pack(pady=5)
-                self.progress.start(10)
-            else:
-                # Update existing loading message
-                self.loading_label.config(text=message)
-                
-            # Bring to front
-            self.loading_frame.lift()
-        elif self.loading_frame:
-            # Hide loading frame
-            self.loading_frame.destroy()
-            self.loading_frame = None
-            self.loading_label = None
-    
-    def _create_menu(self):
+            if self._busy_cursor == 0:
+                QApplication.setOverrideCursor(Qt.WaitCursor)
+            self._busy_cursor += 1
+            self.set_status(message)
+            QApplication.processEvents()
+        else:
+            self._busy_cursor = max(0, self._busy_cursor - 1)
+            if self._busy_cursor == 0:
+                QApplication.restoreOverrideCursor()
+                self.set_status(tr('status_ready'))
+
+    # ------------------------------------------------------------------
+    # Menus
+    # ------------------------------------------------------------------
+    def _create_menu(self) -> None:
         """
         Create and configure the main menu bar.
-        
+
         Sets up the following menus:
-        - File: Reload, import/export filaments, exit
+        - File: Reload, backups, import/export filaments, exit
+        - Edit: Undo/redo and batch editing
         - Language: Language selection with flag icons
-        - View: Theme toggle
+        - View: Theme toggle, visible columns, settings
+        - Tools: Dashboard, price tracker, barcode utility
         - Help: Help, about, and sponsor information
         """
-        # Create menubar with tk.Menu
-        menubar = tk.Menu(self.parent)
-        self.parent.config(menu=menubar)
+        menubar = self.menuBar()
 
-        # File menu with icons
-        file_menu = tk.Menu(menubar, tearoff=0)
-        
-        # Add menu items with icons
-        file_menu.add_command(
-            label=f"🔄 {tr('reload_filaments')}",
-            command=self.controller.reload_filaments
-        )
-        
-        # Add Backup submenu
-        backup_menu = tk.Menu(file_menu, tearoff=0)
-        backup_menu.add_command(
-            label=f"💾 {tr('create_backup')}",
-            command=self.controller.create_backup
-        )
-        backup_menu.add_command(
-            label=f"⏮️ {tr('restore_backup')}",
-            command=self.controller.restore_backup
-        )
-        backup_menu.add_command(
-            label=f"📋 {tr('manage_backups')}",
-            command=self.controller.manage_backups
-        )
-        file_menu.add_cascade(label=f"🔒 {tr('backup')}", menu=backup_menu)
-        
-        file_menu.add_separator()
-        file_menu.add_command(
-            label=f"⬆️ {tr('import_filaments')}",
-            command=self.controller.import_from_zip
-        )
-        file_menu.add_command(
-            label=f"⬇️ {tr('export_filaments')}",
-            command=self.controller.export_to_zip
-        )
-        file_menu.add_separator()
-        file_menu.add_command(
-            label=f"🚪 {tr('exit')}",
-            command=self.parent.quit
-        )
-        menubar.add_cascade(label=tr('file'), menu=file_menu)
+        # File menu
+        file_menu = menubar.addMenu(tr('file'))
+        file_menu.addAction(
+            f"🔄 {tr('reload_filaments')}", self.controller.reload_filaments)
+
+        backup_menu = file_menu.addMenu(f"🔒 {tr('backup')}")
+        backup_menu.addAction(
+            f"💾 {tr('create_backup')}", self.controller.create_backup)
+        backup_menu.addAction(
+            f"⏮️ {tr('restore_backup')}", self.controller.restore_backup)
+        backup_menu.addAction(
+            f"📋 {tr('manage_backups')}", self.controller.manage_backups)
+
+        file_menu.addSeparator()
+        file_menu.addAction(
+            f"⬆️ {tr('import_filaments')}", self.controller.import_from_zip)
+        file_menu.addAction(
+            f"⬇️ {tr('export_filaments')}", self.controller.export_to_zip)
+        file_menu.addSeparator()
+        file_menu.addAction(f"🚪 {tr('exit')}", self.close)
+
+        # Edit menu (undo/redo + batch editing); labels refresh on open
+        self._edit_menu = menubar.addMenu(tr('edit_menu'))
+        self._undo_action = self._edit_menu.addAction(
+            f"↩️ {tr('undo')}", self.controller.undo)
+        self._undo_action.setShortcut('Ctrl+Z')
+        self._redo_action = self._edit_menu.addAction(
+            f"↪️ {tr('redo')}", self.controller.redo)
+        self._redo_action.setShortcut('Ctrl+Y')
+        self._edit_menu.addSeparator()
+        self._edit_menu.addAction(
+            f"📝 {tr('batch_edit')}", self.controller.batch_edit_filaments)
+        self._edit_menu.aboutToShow.connect(self._refresh_edit_menu)
 
         # Language menu with flag icons
-        lang_menu = tk.Menu(menubar, tearoff=0)
+        lang_menu = menubar.addMenu(tr('language_menu'))
         lang_name_map = {
             'en': ('english', '🇬🇧'),
-            'it': ('italian', '🇮🇹')
+            'it': ('italian', '🇮🇹'),
         }
-        
+        lang_group = QActionGroup(self)
+        lang_group.setExclusive(True)
+        current_lang = get_language()
         for lang_code in get_available_languages():
             lang_name, flag_icon = lang_name_map.get(lang_code, (lang_code, '🌐'))
-            lang_name = tr(lang_name)
-            lang_menu.add_radiobutton(
-                label=f"{flag_icon} {lang_name}",
-                value=lang_code,
-                variable=self.lang_var,
-                command=lambda: self.controller.change_language(self.lang_var.get())
-            )
-        menubar.add_cascade(label=tr('language_menu'), menu=lang_menu)
+            action = lang_menu.addAction(f"{flag_icon} {tr(lang_name)}")
+            action.setCheckable(True)
+            action.setChecked(lang_code == current_lang)
+            action.triggered.connect(
+                lambda _checked=False, code=lang_code:
+                self.controller.change_language(code))
+            lang_group.addAction(action)
 
-        # View menu with theme toggle
-        view_menu = tk.Menu(menubar, tearoff=0)
-        self.dark_mode_var = tk.BooleanVar(value=getattr(self.controller, 'dark_mode', True))
-        
-        def update_theme_icon():
-            theme_icon = '🌙' if self.dark_mode_var.get() else '☀️'
-            view_menu.entryconfig(0, label=f"{theme_icon} {tr('dark_mode')}")
-            
-        view_menu.add_checkbutton(
-            label=f"{'🌙' if self.dark_mode_var.get() else '☀️'} {tr('dark_mode')}",
-            command=lambda: [self.controller.toggle_theme(), update_theme_icon()],
-            variable=self.dark_mode_var
-        )
-        self.dark_mode_var.trace_add('write', lambda *_: update_theme_icon())
-        
-        # Add Settings menu item
-        view_menu.add_separator()
-        view_menu.add_command(
-            label=f"⚙️ {tr('settings')}",
-            command=self.controller.show_settings
-        )
-        
-        menubar.add_cascade(label=tr('view'), menu=view_menu)
-        
+        # View menu with theme toggle and columns
+        view_menu = menubar.addMenu(tr('view'))
+        self._dark_mode_action = view_menu.addAction(
+            self._dark_mode_label())
+        self._dark_mode_action.setCheckable(True)
+        self._dark_mode_action.setChecked(
+            getattr(self.controller, 'dark_mode', True))
+        self._dark_mode_action.triggered.connect(self._on_theme_toggled)
+
+        self._columns_menu = view_menu.addMenu(f"🗂️ {tr('columns')}")
+        self._column_actions: Dict[str, QAction] = {}
+        for cid, tr_key, _dk, _kind in ALL_COLUMNS:
+            action = self._columns_menu.addAction(tr(tr_key))
+            action.setCheckable(True)
+            action.setChecked(cid in self.controller.get_visible_columns())
+            action.triggered.connect(
+                lambda checked=False, c=cid:
+                self.controller.set_column_visible(c, checked))
+            self._column_actions[cid] = action
+
+        view_menu.addSeparator()
+        view_menu.addAction(
+            f"⚙️ {tr('settings')}", self.controller.show_settings)
+
         # Tools menu
-        tools_menu = tk.Menu(menubar, tearoff=0)
-        
-        # Add Price Tracker
-        tools_menu.add_command(
-            label=f"📊 {tr('price_tracker')}",
-            command=self.controller.show_price_tracker
-        )
-        
-        # Add Barcode Utility if available
+        tools_menu = menubar.addMenu(tr('tools'))
+        tools_menu.addAction(
+            f"📈 {tr('dashboard')}", self.controller.show_dashboard)
+        tools_menu.addAction(
+            f"📊 {tr('price_tracker')}", self.controller.show_price_tracker)
         if hasattr(self.controller, 'show_barcode_utility'):
-            tools_menu.add_command(
-                label=f"📱 {tr('barcode_utility')}",
-                command=self.controller.show_barcode_utility
-            )
-            
-        # Only show the Tools menu if there are available tools
-        if tools_menu.index('end') is not None:
-            menubar.add_cascade(label=tr('tools'), menu=tools_menu)
-        
-        # Help menu with icons
-        help_menu = tk.Menu(menubar, tearoff=0)
-        help_menu.add_command(
-            label=f"❓ {tr('help')}",
-            command=self.controller.show_help
-        )
-        help_menu.add_command(
-            label=f"ℹ️ {tr('about')}",
-            command=self.controller.show_about
-        )
-        help_menu.add_command(
-            label=f"❤️ {tr('sponsor')}",
-            command=self.controller.show_sponsor_dialog
-        )
-        menubar.add_cascade(label=tr('help'), menu=help_menu)
-        
+            tools_menu.addAction(
+                f"📱 {tr('barcode_utility')}",
+                self.controller.show_barcode_utility)
 
-    def setup_ui(self):
+        # Help menu
+        help_menu = menubar.addMenu(tr('help'))
+        help_menu.addAction(f"❓ {tr('help')}", self.controller.show_help)
+        help_menu.addAction(f"ℹ️ {tr('about')}", self.controller.show_about)
+        help_menu.addAction(
+            f"❤️ {tr('sponsor')}", self.controller.show_sponsor_dialog)
+
+    def _refresh_edit_menu(self) -> None:
+        """Update undo/redo labels and enabled state when the menu opens."""
+        undo_desc = self.controller.undo_description()
+        redo_desc = self.controller.redo_description()
+        self._undo_action.setEnabled(bool(undo_desc))
+        self._undo_action.setText(
+            f"↩️ {tr('undo')}" + (f" ({undo_desc})" if undo_desc else ''))
+        self._redo_action.setEnabled(bool(redo_desc))
+        self._redo_action.setText(
+            f"↪️ {tr('redo')}" + (f" ({redo_desc})" if redo_desc else ''))
+
+    def _dark_mode_label(self) -> str:
+        """Return the themed label for the dark-mode toggle action."""
+        icon = '🌙' if getattr(self.controller, 'dark_mode', True) else '☀️'
+        return f"{icon} {tr('dark_mode')}"
+
+    def _on_theme_toggled(self) -> None:
+        """Toggle the theme via the controller and refresh the menu label."""
+        self.controller.toggle_theme()
+        self._dark_mode_action.setText(self._dark_mode_label())
+        self._dark_mode_action.setChecked(self.controller.dark_mode)
+
+    # ------------------------------------------------------------------
+    # Central UI
+    # ------------------------------------------------------------------
+    def setup_ui(self) -> None:
         """
         Set up the main user interface components.
-        
-        Creates the main application layout with left and right panels:
+
+        Creates the main application layout with resizable left/right panels
+        and a status bar:
         - Left panel: Filament list with search and action buttons
         - Right panel: Detailed filament information in tabs
         """
-        self.pack(fill=tk.BOTH, expand=True, padx=10, pady=10)
+        central = QWidget(self)
+        self.setCentralWidget(central)
+        layout = QVBoxLayout(central)
+        layout.setContentsMargins(10, 10, 10, 10)
 
-        main_frame = ttk.Frame(self)
-        main_frame.pack(fill=tk.BOTH, expand=True)
-        main_frame.columnconfigure(0, weight=1)
-        main_frame.columnconfigure(1, weight=1)
-        main_frame.rowconfigure(0, weight=1)
+        self.splitter = QSplitter(Qt.Horizontal, central)
+        layout.addWidget(self.splitter, 1)
 
-        self._create_left_panel(main_frame)
-        self._create_right_panel(main_frame)
+        self._create_left_panel()
+        self._create_right_panel()
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 2)
 
-    def _create_left_panel(self, parent):
+        # Bottom-right close button (red background, white text)
+        bottom_row = QHBoxLayout()
+        bottom_row.addStretch(1)
+        close_btn = QPushButton(
+            f"🚪 {tr('exit')}", central, clicked=self.close)
+        close_btn.setObjectName('redButton')
+        bottom_row.addWidget(close_btn)
+        layout.addLayout(bottom_row)
+
+        self._create_status_bar()
+
+    def _create_left_panel(self) -> None:
         """
         Create the left panel containing the filament list and controls.
-        
-        Args:
-            parent: The parent widget for this panel.
-            
+
         The panel includes:
-        - Search box for filtering filaments
-        - Sortable list of filaments
-        - Action buttons (Add, Edit, Delete)
+        - Search box for filtering filaments (debounced by the controller)
+        - Sortable list of filaments with customizable columns
+        - Action buttons (Add, Edit, Delete, Batch Edit)
         """
-        list_frame = ttk.Frame(parent)
-        list_frame.grid(row=0, column=0, sticky="nsew", padx=(0, 5))
-        list_frame.columnconfigure(0, weight=1)
-        list_frame.rowconfigure(1, weight=1)
+        left = QWidget(self.splitter)
+        left_layout = QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
 
-        search_frame = ttk.Frame(list_frame)
-        search_frame.grid(row=0, column=0, sticky="ew", pady=(0, 5))
-        search_frame.columnconfigure(1, weight=1)
-        ttk.Label(search_frame, text=tr('search_label')).grid(row=0, column=0, sticky="w")
-        self.search_var = tk.StringVar()
-        search_entry = ttk.Entry(search_frame, textvariable=self.search_var)
-        search_entry.grid(row=0, column=1, sticky="ew", padx=(5, 0))
-        self.search_var.trace_add('write', lambda *args: self.controller.filter_filaments())
+        search_row = QHBoxLayout()
+        search_row.addWidget(QLabel(tr('search_label')))
+        self.search_edit = QLineEdit(left)
+        self.search_edit.textChanged.connect(
+            lambda _text: self.controller.filter_filaments())
+        search_row.addWidget(self.search_edit, 1)
+        left_layout.addLayout(search_row)
 
-        self.filament_list = ttk.Treeview(list_frame, columns=self.columns, show="headings")
-        self.column_map = {
-            'Filename': 'col_filename',
-            'Brand': 'col_brand',
-            'Material': 'col_material',
-            'Color': 'col_color',
-            'Remaining': 'col_remaining',
-        }
-        for col in self.columns:
-            self.filament_list.heading(col, text=tr(self.column_map.get(col, col)), command=lambda c=col: self.controller.sort_filaments(c))
-        self.filament_list.grid(row=1, column=0, sticky="nsew")
-        self.filament_list.bind('<<TreeviewSelect>>', self.controller.on_filament_select)
+        all_col_ids = [cid for cid, *_ in ALL_COLUMNS]
+        self.filament_list = QTableWidget(0, len(all_col_ids), left)
+        self.filament_list.setHorizontalHeaderLabels(
+            [tr(tr_key) for _cid, tr_key, _dk, _kind in ALL_COLUMNS])
+        self.filament_list.setSelectionBehavior(QTableWidget.SelectRows)
+        self.filament_list.setSelectionMode(QTableWidget.ExtendedSelection)
+        self.filament_list.setEditTriggers(QTableWidget.NoEditTriggers)
+        self.filament_list.verticalHeader().setVisible(False)
+        self.filament_list.setShowGrid(True)
+        self.filament_list.horizontalHeader().sectionClicked.connect(
+            lambda index: self.controller.sort_filaments(all_col_ids[index]))
+        self.filament_list.itemSelectionChanged.connect(
+            self.controller.on_filament_select)
+        self.apply_visible_columns()
+        left_layout.addWidget(self.filament_list, 1)
 
-        scrollbar = ttk.Scrollbar(list_frame, orient='vertical', command=self.filament_list.yview)
-        self.filament_list.configure(yscrollcommand=scrollbar.set)
-        scrollbar.grid(row=1, column=1, sticky="ns")
+        button_grid = QVBoxLayout()
+        row1 = QHBoxLayout()
+        row1.addWidget(QPushButton(tr('add_filament'), clicked=self.controller.add_filament))
+        row1.addWidget(QPushButton(tr('edit_filament'), clicked=self.controller.edit_filament))
+        row2 = QHBoxLayout()
+        row2.addWidget(QPushButton(tr('delete_filament'), clicked=self.controller.delete_filament))
+        row2.addWidget(QPushButton(tr('batch_edit'), clicked=self.controller.batch_edit_filaments))
+        button_grid.addLayout(row1)
+        button_grid.addLayout(row2)
+        left_layout.addLayout(button_grid)
 
-        button_frame = ttk.Frame(list_frame)
-        button_frame.grid(row=2, column=0, columnspan=2, sticky="ew", pady=(5, 0))
-        button_frame.columnconfigure(0, weight=1)
-        button_frame.columnconfigure(1, weight=1)
-        ttk.Button(button_frame, text=tr('add_filament'), command=self.controller.add_filament).grid(row=0, column=0, sticky="ew", padx=(0, 2))
-        ttk.Button(button_frame, text=tr('edit_filament'), command=self.controller.edit_filament).grid(row=0, column=1, sticky="ew", padx=(2, 0))
-        ttk.Button(button_frame, text=tr('delete_filament'), command=self.controller.delete_filament).grid(row=1, column=0, columnspan=2, sticky="ew", pady=(2,0))
+        self.splitter.addWidget(left)
 
-    def _create_right_panel(self, parent):
+    def _create_right_panel(self) -> None:
         """
         Create the right panel showing detailed filament information.
-        
-        Args:
-            parent: The parent widget for this panel.
-            
-        The panel includes a notebook with three tabs:
+
+        The panel includes a tab widget with four tabs:
         - Details: Basic filament information
         - Properties: Physical and usage properties
         - Slicer Settings: 3D printing parameters
+        - Image: Filament image with lazy loading and drag & drop
         """
-        details_notebook = ttk.Notebook(parent)
-        details_notebook.grid(row=0, column=1, sticky="nsew", padx=(5, 0))
+        self.details_notebook = QTabWidget(self.splitter)
 
-        details_tab = ttk.Frame(details_notebook)
-        properties_tab = ttk.Frame(details_notebook)
-        slicer_tab = ttk.Frame(details_notebook)
+        self.details_text = QTextBrowser()
+        self.properties_text = QTextBrowser()
+        self.slicer_settings_text = QTextBrowser()
+        for widget in (self.details_text, self.properties_text,
+                       self.slicer_settings_text):
+            widget.setOpenExternalLinks(False)
 
-        details_notebook.add(details_tab, text=tr('details_title'))
-        details_notebook.add(properties_tab, text=tr('properties_title'))
-        details_notebook.add(slicer_tab, text=tr('slicer_settings'))
+        self.details_notebook.addTab(self.details_text, tr('details_title'))
+        self.details_notebook.addTab(self.properties_text, tr('properties_title'))
+        self.details_notebook.addTab(self.slicer_settings_text, tr('slicer_settings'))
 
-        # Configure text tags for styling
-        text_widgets = []
-        
-        # Details tab
-        self.details_text = tk.Text(details_tab, wrap='word', state='disabled', padx=10, pady=10)
-        self.details_text.pack(expand=True, fill='both')
-        text_widgets.append(self.details_text)
-        
-        # Properties tab
-        self.properties_text = tk.Text(properties_tab, wrap='word', state='disabled', padx=10, pady=10)
-        self.properties_text.pack(expand=True, fill='both')
-        text_widgets.append(self.properties_text)
-        
-        # Slicer settings tab
-        self.slicer_settings_text = tk.Text(slicer_tab, wrap='word', state='disabled', padx=10, pady=10)
-        self.slicer_settings_text.pack(expand=True, fill='both')
-        text_widgets.append(self.slicer_settings_text)
-        
-        # Configure tags for consistent styling
-        for widget in text_widgets:
-            widget.tag_configure('bold', font=('TkDefaultFont', 10, 'bold'))
-            widget.tag_configure('normal', font=('TkDefaultFont', 10))
+        self._create_image_tab()
+        self.splitter.addWidget(self.details_notebook)
 
-    def update_filament_list(self, filaments: Dict[str, Any]):
-        """Update the filament list with the given filament data.
-        
+    def _create_image_tab(self) -> None:
+        """
+        Create the filament image tab.
+
+        Shows the filament image (lazily loaded), a hint when empty, buttons
+        to set/remove the image, and accepts dropped image files via Qt's
+        native drag & drop support.
+        """
+        image_tab = QWidget(self.details_notebook)
+        layout = QVBoxLayout(image_tab)
+        layout.setContentsMargins(10, 10, 10, 10)
+
+        self.image_label = ImageDropLabel(
+            self.controller.on_image_dropped, image_tab)
+        self.image_label.setSizePolicy(
+            QSizePolicy.Expanding, QSizePolicy.Expanding)
+        layout.addWidget(self.image_label, 1)
+
+        buttons = QHBoxLayout()
+        buttons.addWidget(QPushButton(
+            tr('set_image'), clicked=self.controller.browse_filament_image))
+        buttons.addWidget(QPushButton(
+            tr('remove_image'), clicked=self.controller.remove_filament_image))
+        buttons.addStretch(1)
+        layout.addLayout(buttons)
+
+        self.details_notebook.addTab(image_tab, tr('image_tab'))
+        self._reset_image_hint()
+
+    def _create_status_bar(self) -> None:
+        """Create the status bar at the bottom of the window."""
+        self.statusBar().showMessage(tr('status_ready'))
+        self.count_label = QLabel(self)
+        self.statusBar().addPermanentWidget(self.count_label)
+
+    def set_status(self, message: str) -> None:
+        """Show a transient message in the status bar."""
+        self.statusBar().showMessage(message)
+
+    def _image_hint(self) -> str:
+        """Return the empty-image hint including the drag & drop tip."""
+        return f"{tr('no_image')}\n{tr('drop_image_hint')}"
+
+    def _reset_image_hint(self) -> None:
+        """Clear the image display and show the empty-image hint."""
+        self.image_label.setPixmap(QPixmap())
+        self.image_label.setText(self._image_hint())
+
+    # ------------------------------------------------------------------
+    # Data display
+    # ------------------------------------------------------------------
+    def update_filament_list(self, filaments: Dict[str, Any]) -> None:
+        """
+        Update the filament list with the given filament data.
+
         Args:
-            filaments: Dictionary mapping filenames to filament data
+            filaments: Dictionary mapping filenames to filament data.
         """
-        self.filament_list.delete(*self.filament_list.get_children())
+        self.filament_list.blockSignals(True)
+        self.filament_list.setRowCount(0)
 
-        # Sort the filaments
-        sort_by_key = self.sort_by.lower().replace(' ', '_')
-        if sort_by_key == 'filename':
-            sort_key_func = lambda item: item[0].lower()
-        elif sort_by_key == 'remaining':
-            sort_key_func = lambda item: self._safe_float(item[1].get('remaining_quantity', 0))
-        else:
-            sort_key_func = lambda item: str(item[1].get(sort_by_key, '')).lower()
+        threshold = getattr(self.controller, 'low_stock_threshold', 20.0)
+        low_count = 0
+        col_specs = [(cid, dk, kind) for cid, _t, dk, kind in ALL_COLUMNS]
 
-        sorted_filaments = sorted(filaments.items(), key=sort_key_func, reverse=self.sort_order == 'desc')
+        sorted_filaments = sorted(
+            filaments.items(),
+            key=lambda item: sort_key_for_column(item[1], item[0], self.sort_by),
+            reverse=self.sort_order == 'desc')
 
-        # Add filaments to the list
-        for filename, data in sorted_filaments:
-            try:
-                remaining_qty = float(data.get('remaining_quantity', 0))
-                remaining_text = f"{remaining_qty:.1f} g"
-            except (ValueError, TypeError):
-                remaining_text = tr('not_available')
+        self.filament_list.setRowCount(len(sorted_filaments))
+        for row, (filename, data) in enumerate(sorted_filaments):
+            data = dict(data)
+            data['filename'] = filename
 
-            self.filament_list.insert(
-                '', 'end', iid=filename,
-                values=(
-                    filename,
-                    data.get('brand', ''),
-                    data.get('material', ''),
-                    data.get('color', ''),
-                    remaining_text
-                )
-            )
-        
-        # Adjust column widths
+            initial = _to_float(data.get('initial_quantity'))
+            remaining = _to_float(data.get('remaining_quantity'))
+            is_low = initial > 0 and (remaining / initial * 100.0) < threshold
+            if is_low:
+                low_count += 1
+
+            for col, (_cid, data_key, kind) in enumerate(col_specs):
+                item = QTableWidgetItem(format_column_value(data, data_key, kind))
+                if col == 0:
+                    item.setData(Qt.UserRole, filename)
+                if is_low:
+                    item.setForeground(_LOW_STOCK_COLOR)
+                self.filament_list.setItem(row, col, item)
+
+        self.filament_list.blockSignals(False)
+        self.count_label.setText(
+            tr('filaments_count', count=len(sorted_filaments), low=low_count))
+
         self._adjust_column_widths()
 
     def update_details_panel(self, data: Dict[str, Any]) -> None:
-        """Update the details panel with filament information.
-        
-        Args:
-            data: Dictionary containing filament data
         """
-        self.clear_details_panel()
+        Update the details panel with filament information.
 
-        def _safe_format(value, format_spec: str, default_val: str = tr('not_available')) -> str:
-            """Safely format a numeric value with a format specifier.
-            
-            Args:
-                value: The value to format
-                format_spec: The format specification string
-                default_val: Default value if conversion fails
-                
-            Returns:
-                Formatted string or default value
-            """
+        Args:
+            data: Dictionary containing filament data.
+        """
+        self._current_filename = data.get('filename')
+
+        def _safe_format(value, format_spec: str,
+                         default_val: str = tr('not_available')) -> str:
+            """Safely format a numeric value with a format specifier."""
             try:
                 return format(float(value), format_spec)
             except (ValueError, TypeError):
                 return default_val
 
-        details_content = (
+        self.details_text.setPlainText(
             f"{tr('detail_brand')}: {data.get('brand', tr('not_available'))}\n"
             f"{tr('detail_material')}: {data.get('material', tr('not_available'))}\n"
             f"{tr('detail_color')}: {data.get('color', tr('not_available'))}\n"
-            f"{tr('detail_description')}: {data.get('description', tr('not_available'))}"
-        )
-        self.details_text.config(state='normal')
-        self.details_text.insert('1.0', details_content)
-        self.details_text.config(state='disabled')
+            f"{tr('detail_description')}: {data.get('description', tr('not_available'))}")
 
-        properties_content = (
+        self.properties_text.setPlainText(
             f"{tr('detail_diameter')}: {_safe_format(data.get('diameter'), '.2f')} mm\n"
             f"{tr('detail_density')}: {_safe_format(data.get('density'), '.2f')} g/cm³\n"
-            f"{tr('detail_cost_per_kg')}: ${_safe_format(data.get('cost_per_kg'), '.2f')}\n"
-            f"{tr('detail_cost_per_meter')}: ${_safe_format(data.get('cost_per_meter'), '.4f')}\n"
+            f"{tr('detail_cost_per_kg')}: €{_safe_format(data.get('cost_per_kg'), '.2f')}\n"
+            f"{tr('detail_cost_per_meter')}: €{_safe_format(data.get('cost_per_meter'), '.4f')}\n"
             f"{tr('detail_initial_qty')}: {_safe_format(data.get('initial_quantity'), '.1f')} g\n"
             f"{tr('detail_remaining_qty')}: {_safe_format(data.get('remaining_quantity'), '.1f')} g\n"
-            f"{tr('detail_last_used')}: {data.get('last_used', tr('never'))}"
-        )
-        self.properties_text.config(state='normal')
-        self.properties_text.insert('1.0', properties_content)
-        self.properties_text.config(state='disabled')
+            f"{tr('detail_last_used')}: {data.get('last_used', tr('never'))}")
 
-        slicer_content = data.get('slicer_settings', tr('no_slicer_settings'))
-        self.slicer_settings_text.config(state='normal')
-        self.slicer_settings_text.insert('1.0', slicer_content)
-        self.slicer_settings_text.config(state='disabled')
+        self.slicer_settings_text.setPlainText(
+            str(data.get('slicer_settings', tr('no_slicer_settings'))))
 
-    def clear_details_panel(self):
+        self._update_image_panel(data.get('image'))
+
+    def _update_image_panel(self, image_name: Optional[str]) -> None:
+        """Lazily load and display the filament image, or show a hint."""
+        pixmap = (self.controller.get_filament_photo(image_name)
+                  if image_name else None)
+        self._filament_photo = pixmap  # keep a reference alive
+        if pixmap is not None and not pixmap.isNull():
+            self.image_label.setPixmap(pixmap)
+            self.image_label.setText('')
+        else:
+            self._reset_image_hint()
+
+    def clear_details_panel(self) -> None:
         """
         Clear all content from the details panel tabs.
-        
+
         Resets the text in all detail tabs to be empty and disabled.
         """
-        for widget in [self.details_text, self.properties_text, self.slicer_settings_text]:
-            widget.config(state='normal')
-            widget.delete('1.0', tk.END)
-            widget.config(state='disabled')
+        self._current_filename = None
+        self._filament_photo = None
+        for widget in (self.details_text, self.properties_text,
+                       self.slicer_settings_text):
+            widget.clear()
+        self._reset_image_hint()
+
+    def get_selected_filenames(self) -> List[str]:
+        """Return the filenames of all currently selected rows."""
+        rows = sorted({item.row()
+                       for item in self.filament_list.selectedItems()})
+        filenames = []
+        for row in rows:
+            item = self.filament_list.item(row, 0)
+            if item is not None:
+                filenames.append(item.data(Qt.UserRole))
+        return filenames
 
     def get_search_query(self) -> str:
         """
         Get the current search query from the search box.
-        
+
         Returns:
             str: The current search text entered by the user.
         """
-        return self.search_var.get()
+        return self.search_edit.text()
 
-    def _safe_float(self, value):
-        """Safely convert a value to float, returning 0.0 on failure.
-        
-        Args:
-            value: The value to convert to float
-            
-        Returns:
-            float: The converted value, or 0.0 if conversion fails
-        """
-        try:
-            return float(value)
-        except (ValueError, TypeError):
-            return 0.0
-    
-    def _adjust_column_widths(self):
-        """Adjust column widths based on content."""
-        # Set minimum width based on column header
-        for col in self.columns:
-            self.filament_list.column(col, width=tkFont.Font().measure(col.title()) + 20)
-        
-        # Adjust width based on content
-        for item in self.filament_list.get_children():
-            values = self.filament_list.item(item, 'values')
-            for i, value in enumerate(values):
-                if i < len(self.columns):
-                    col = self.columns[i]
-                    width = tkFont.Font().measure(str(value)) + 20
-                    if self.filament_list.column(col, 'width') < width:
-                        self.filament_list.column(col, width=width)
+    def _adjust_column_widths(self) -> None:
+        """Adjust column widths based on content (sampled for performance)."""
+        metrics = QFontMetrics(QFont())
+        visible = set(self.columns)
+        row_count = min(self.filament_list.rowCount(), _COLUMN_MEASURE_SAMPLE)
+
+        for col, (cid, tr_key, _dk, _kind) in enumerate(ALL_COLUMNS):
+            if cid not in visible:
+                continue
+            max_text = tr(tr_key)
+            for row in range(row_count):
+                item = self.filament_list.item(row, col)
+                if item is not None and len(item.text()) > len(max_text):
+                    max_text = item.text()
+            width = metrics.horizontalAdvance(max_text) + 30
+            if self.filament_list.columnWidth(col) < width:
+                self.filament_list.setColumnWidth(col, width)

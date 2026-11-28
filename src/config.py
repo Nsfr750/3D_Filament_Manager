@@ -1,9 +1,8 @@
 import os
 import json
-from pathlib import Path
-from typing import Dict, Any, Optional, List, Union
-from src.version import __version__, __display_version__
-from dataclasses import dataclass, field, asdict
+from typing import Dict, Any, Optional
+from src.version import get_version
+from dataclasses import dataclass
 from enum import Enum
 
 # Get the absolute path of the project root directory
@@ -81,6 +80,8 @@ class BackupConfig:
 DEFAULT_SETTINGS = {
     "dark_mode": True,
     "language": "en",
+    "low_stock_threshold": 20.0,
+    "visible_columns": ["filename", "brand", "material", "color", "remaining"],
     "backup": {
         "enabled": True,
         "frequency": "weekly",
@@ -90,6 +91,10 @@ DEFAULT_SETTINGS = {
         "backup_on_exit": True,
         "last_backup": None,
         "backup_dir": os.path.join(PROJECT_ROOT, "backups")
+    },
+    "paths": {
+        "backup_dir": os.path.join(PROJECT_ROOT, "backups"),
+        "fdm_dir": FDM_DIR
     }
 }
 

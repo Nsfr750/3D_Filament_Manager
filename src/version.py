@@ -10,16 +10,16 @@ from typing import Dict, Any, Optional
 from pathlib import Path
 
 # Version constants following Semantic Versioning 2.0.0
-__version__ = "1.2.0"
-__display_version__ = "1.2.0"
+__version__ = "1.4.0"
+__display_version__ = "1.4.0"
 __version_info__ = {
     "version": __version__,
     "major": 1,
-    "minor": 2,
+    "minor": 4,
     "patch": 0,
     "prerelease": None,
     "build": None,
-    "release_date": "2025-08-25"
+    "release_date": "2026-11-28"
 }
 
 def get_version() -> str:

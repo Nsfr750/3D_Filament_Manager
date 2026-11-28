@@ -1,160 +1,93 @@
+"""
+About dialog for the 3D Filament Manager (PySide6).
+
+Displays application information including version, author, and a brief
+description. The logo is resized with Wand (ImageMagick) - no PIL/Pillow.
+"""
 import os
 import sys
-import tkinter as tk
-from tkinter import ttk
+
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QPixmap
+from PySide6.QtWidgets import (
+    QDialog, QHBoxLayout, QLabel, QPushButton, QVBoxLayout,
+)
 from wand.image import Image as WandImage
-from wand.display import display as wand_display
-import io
-import base64
-from src.version_info import APP_VERSION
+
+from src.version import __version__ as APP_VERSION
 from .lang import tr
 
+
 def resource_path(relative_path):
-    """ Get absolute path to resource, works for dev and for PyInstaller """
+    """Get absolute path to resource, works for dev and for PyInstaller."""
     try:
         # PyInstaller creates a temp folder and stores path in _MEIPASS
         base_path = sys._MEIPASS
     except Exception:
-        base_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
-    
-    path = os.path.join(base_path, relative_path)
-    print(f"Trying to load resource: {path}")  # Debug
-    return path
+        base_path = os.path.abspath(
+            os.path.join(os.path.dirname(__file__), '..', '..'))
+    return os.path.join(base_path, relative_path)
+
 
 def show_about_dialog(parent, dark_mode=False):
     """
     Display the About dialog box with application information.
-    
-    This function creates a modal dialog window that shows information about the application,
-    including version, author, and a brief description. The dialog supports both light and
-    dark themes.
-    
-    Args:
-        parent: The parent Tkinter window that will own this dialog.
-        dark_mode: If True, uses dark theme colors; otherwise uses light theme.
-                  Defaults to False.
-                  
-    The dialog includes:
-    - Application title
-    - Version information
-    - Author information
-    - Description text
-    - A close button
-    
-    The dialog is centered on screen and made modal to prevent interaction with
-    the parent window until closed.
-    """
-    dialog = tk.Toplevel(parent)
-    dialog.title(tr('about_dialog_title'))
-    
-    # Apply theme
-    bg_color = "#2b2b2b" if dark_mode else "#f0f0f0"
-    fg_color = "#ffffff" if dark_mode else "#000000"
-    
-    dialog.configure(bg=bg_color)
-    
-    # Create main container frame
-    container = ttk.Frame(dialog)
-    container.pack(fill=tk.BOTH, expand=True, padx=20, pady=20)
-    
-    # Create left frame for logo
-    left_frame = ttk.Frame(container)
-    left_frame.pack(side=tk.LEFT, padx=(0, 20))
 
-    # Load and display logo
+    Args:
+        parent: The parent widget that will own this dialog.
+        dark_mode: If True, the app dark theme is already applied
+                   (kept for API compatibility).
+    """
+    dialog = QDialog(parent)
+    dialog.setWindowTitle(tr('about_dialog_title'))
+    dialog.setModal(True)
+    dialog.setMinimumSize(500, 300)
+
+    container = QHBoxLayout(dialog)
+
+    # Logo (resized with Wand, no PIL)
     try:
-        # Try to get the base path for PyInstaller
-        def resource_path(relative_path):
-            """ Get absolute path to resource, works for dev and for PyInstaller """
-            try:
-                # PyInstaller creates a temp folder and stores path in _MEIPASS
-                base_path = sys._MEIPASS
-            except Exception:
-                base_path = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
-            
-            return os.path.join(base_path, relative_path)
-        
         logo_path = resource_path(os.path.join('src', 'assets', 'logo.png'))
-        print(f"Logo path: {logo_path}")  # Debug
-        print(f"File exists: {os.path.exists(logo_path)}")  # Debug
         if os.path.exists(logo_path):
-            # Usa Wand per aprire e ridimensionare l'immagine
             with WandImage(filename=logo_path) as img:
-                # Ridimensiona mantenendo le proporzioni
                 img.resize(100, 100)
-                
-                # Converti in formato PNG in memoria
                 img.format = 'png'
-                img_data = img.make_blob()
-                
-                # Crea un oggetto PhotoImage da usare con Tkinter
-                b64_data = base64.b64encode(img_data).decode('utf-8')
-                logo_img = tk.PhotoImage(data=b64_data)
-                
-                # Crea e mostra l'immagine
-                logo_label = ttk.Label(left_frame, image=logo_img)
-                logo_label.image = logo_img  # Mantieni un riferimento
-                logo_label.pack(pady=10)
+                pixmap = QPixmap()
+                pixmap.loadFromData(img.make_blob())
+            if not pixmap.isNull():
+                logo_label = QLabel(dialog)
+                logo_label.setPixmap(pixmap)
+                logo_label.setAlignment(Qt.AlignTop)
+                container.addWidget(logo_label)
     except Exception as e:
         print(f"Error loading logo: {e}")
-    
-    # Create right frame for text content
-    main_frame = ttk.Frame(container)
-    main_frame.pack(side=tk.RIGHT, fill=tk.BOTH, expand=True)
-    
-    # Configure style
-    style = ttk.Style()
-    style.configure('About.TLabel', background=bg_color, foreground=fg_color, font=('Arial', 10))
-    style.configure('Title.TLabel', background=bg_color, foreground=fg_color, font=('Arial', 12, 'bold'))
-    
-    # Add title
-    title_label = ttk.Label(main_frame, text=tr('app_title'), style='Title.TLabel')
-    title_label.pack(anchor='w', pady=(0, 10))
-    
-    # Add version info
-    version_label = ttk.Label(main_frame, text=f"{tr('version')}: {APP_VERSION}", style='About.TLabel')
-    version_label.pack(anchor='w', pady=2)
-    
-    # Add author info
-    author_label = ttk.Label(main_frame, text=f"{tr('created_by')}: Nsfr750", style='About.TLabel')
-    author_label.pack(anchor='w', pady=2)
-    
-    # Add description
-    description_label = ttk.Label(
-        main_frame, 
-        text=tr('about_description'),
-        style='About.TLabel',
-        wraplength=350,
-        justify=tk.LEFT
-    )
-    description_label.pack(pady=(10, 20), fill=tk.X)
-    
-    # Add close button with red background and white text
-    style = ttk.Style()
-    style.configure('Red.TButton', 
-                   background='red', 
-                   foreground='white',
-                   font=('TkDefaultFont', 10, 'bold'))
-    
-    close_button = ttk.Button(
-        main_frame, 
-        text=tr('close'), 
-        command=dialog.destroy,
-        style='Red.TButton',
-        width=10
-    )
-    close_button.pack(pady=(10, 0), side=tk.RIGHT)
-    
-    # Center the dialog
-    dialog.update_idletasks()
-    width = 500  # Increased width to accommodate the logo
-    height = 300  # Slightly increased height
-    x = (dialog.winfo_screenwidth() // 2) - (width // 2)
-    y = (dialog.winfo_screenheight() // 2) - (height // 2)
-    dialog.geometry(f'{width}x{height}+{x}+{y}')
-    dialog.minsize(width, height)  # Prevent the dialog from being resized too small
-    
-    # Make the dialog modal
-    dialog.transient(parent)
-    dialog.grab_set()
-    parent.wait_window(dialog)
+
+    # Text content
+    text_layout = QVBoxLayout()
+    container.addLayout(text_layout, 1)
+
+    title_label = QLabel(tr('app_title'), dialog)
+    title_font = title_label.font()
+    title_font.setPointSize(12)
+    title_font.setBold(True)
+    title_label.setFont(title_font)
+    text_layout.addWidget(title_label)
+
+    text_layout.addWidget(QLabel(f"{tr('version')}: {APP_VERSION}", dialog))
+    text_layout.addWidget(QLabel(f"{tr('created_by')}: Nsfr750", dialog))
+
+    description_label = QLabel(tr('about_description'), dialog)
+    description_label.setWordWrap(True)
+    text_layout.addWidget(description_label)
+    text_layout.addStretch(1)
+
+    # Close button (bottom right, red with white text)
+    close_row = QHBoxLayout()
+    close_row.addStretch(1)
+    close_btn = QPushButton(tr('close'), dialog, clicked=dialog.accept)
+    close_btn.setObjectName('redButton')
+    close_row.addWidget(close_btn)
+    text_layout.addLayout(close_row)
+
+    dialog.resize(500, 300)
+    dialog.exec()

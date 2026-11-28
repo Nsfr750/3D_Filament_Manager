@@ -1,41 +1,42 @@
-import tkinter as tk
+import sys
 import os
 import logging
+
+from PySide6.QtWidgets import QApplication
+from PySide6.QtGui import QIcon
+
 from src.app import FilamentManagerApp
 from src.ui.lang import tr, _load_lang
 from src.utils.error_logger import ErrorLogger
 
+
 def main():
+    """Application entry point: create the QApplication and run the app."""
     # Load language first
     _load_lang()
 
     # Setup error logging first
     ErrorLogger.setup_logging()
 
-    # Create the main application window
-    root = tk.Tk()
-    root.title(tr('title'))
-    
+    # Create the Qt application
+    app = QApplication(sys.argv)
+    app.setApplicationName(tr('title'))
+    app.setOrganizationName('Tuxxle')
+
     # Set application icon
     try:
-        icon_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'src', 'assets', 'logo.png')
+        icon_path = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)),
+            'src', 'assets', 'logo.png')
         if os.path.exists(icon_path):
-            icon = tk.PhotoImage(file=icon_path)
-            root.iconphoto(True, icon)
+            app.setWindowIcon(QIcon(icon_path))
     except Exception as e:
         logging.warning(f"Could not load application icon: {e}")
-    
-    # Center the window
-    root.update_idletasks()
-    width = 800
-    height = 600
-    x = (root.winfo_screenwidth() // 2) - (width // 2)
-    y = (root.winfo_screenheight() // 2) - (height // 2)
-    root.geometry(f'{width}x{height}+{x}+{y}')
-    
+
     # Instantiate and run the application
-    app = FilamentManagerApp(root)
-    app.run()
+    manager = FilamentManagerApp(app)
+    manager.run()
+
 
 if __name__ == "__main__":
     main()

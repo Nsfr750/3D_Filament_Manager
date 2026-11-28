@@ -1,20 +1,20 @@
-import tkinter as tk
-from tkinter import messagebox, filedialog
+from PySide6.QtCore import QTimer
+from PySide6.QtWidgets import QFileDialog, QMessageBox
 import logging
-import json
 import os
-from datetime import datetime
-from pathlib import Path
 
 from src.data.filament_manager import FilamentManager
-from src.ui.main_window import MainWindow
-from src.ui.dialogs import AddEditDialog, show_backup_dialog, BarcodeDialog, PriceTrackerDialog
+from src.ui.main_window import MainWindow, DEFAULT_VISIBLE_COLUMNS
+from src.ui.dialogs import (AddEditDialog, PriceTrackerDialog,
+                            show_batch_edit_dialog)
 from src.ui.dialogs.settings_dialog import show_settings_dialog
-from src.config import APP_DATA_DIR, BACKUP_DIR, ensure_directories_exist
-from src.version_info import APP_VERSION
-from src.ui.about import show_about_dialog
-from src.ui.help import show_help_dialog
-from src.ui.sponsor import show_sponsor_dialog
+from src.utils.undo_manager import UndoManager
+from src.utils import image_manager
+from src.utils.image_manager import ImageCache
+from src.config import (
+    BACKUP_DIR, SETTINGS_FILE, ensure_directories_exist,
+    load_settings as _config_load_settings,
+    save_settings as _config_save_settings)
 from src.ui.lang import set_language, tr
 from src.ui.theme import apply_dark_theme, apply_light_theme
 from src.utils.backup_manager import BackupManager
@@ -36,20 +36,20 @@ class FilamentManagerApp:
         main_window: Main application window UI component.
     """
 
-    def __init__(self, root):
+    def __init__(self, app):
         """
         Initialize the FilamentManager application.
-        
+
         Args:
-            root: The root Tkinter window.
+            app: The QApplication instance.
         """
-        self.root = root
+        self.app = app
         self.logger = logging.getLogger(__name__)
-        
-        # Load settings
-        self.settings_file = 'settings.json'
+
+        # Load settings (JSON config file in the app config directory)
+        self.settings_file = SETTINGS_FILE
         self.settings = self._load_settings()
-        
+
         # Apply theme
         self.dark_mode = self.settings.get('dark_mode', True)
         self._apply_theme()
@@ -83,11 +83,26 @@ class FilamentManagerApp:
         
         # Create initial backup if enabled
         if self.backup_settings.get('backup_on_startup', True):
-            self.root.after(1000, self._create_startup_backup)
-        
+            QTimer.singleShot(1000, self._create_startup_backup)
+
         self.data_manager = FilamentManager()
-        self.main_window = MainWindow(root, self)
-        
+
+        # Undo/redo history and UI preferences
+        self.undo_manager = UndoManager(self.data_manager)
+        self.image_cache = ImageCache()
+        self.low_stock_threshold = float(self.settings.get('low_stock_threshold', 20.0))
+        self.visible_columns = self.settings.get(
+            'visible_columns', list(DEFAULT_VISIBLE_COLUMNS))
+
+        # Debounce timer for the search box
+        self._search_timer = QTimer(self.app)
+        self._search_timer.setSingleShot(True)
+        self._search_timer.timeout.connect(self.update_view)
+
+        self.main_window = MainWindow(None, self)
+        # The main window is the parent widget for dialogs
+        self.root = self.main_window
+
         self.load_initial_data()
 
     def load_initial_data(self):
@@ -107,7 +122,7 @@ class FilamentManagerApp:
             
         except Exception as e:
             self.logger.error(f"Error loading initial data: {e}")
-            messagebox.showerror("Error", "Failed to load filament data. Check logs for details.")
+            QMessageBox.critical(self.root, "Error", "Failed to load filament data. Check logs for details.")
         finally:
             # Hide loading indicator
             self.main_window.show_loading(False)
@@ -126,37 +141,9 @@ class FilamentManagerApp:
             filaments = self.data_manager.search_filaments(query)
         else:
             filaments = self.data_manager.get_all_filaments()
-            
-        # Apply sorting
-        self._apply_sorting(filaments)
         
-        # Update the UI
+        # Update the UI (sorting is applied by the view)
         self.main_window.update_filament_list(filaments)
-        
-    def _apply_sorting(self, filaments: dict) -> None:
-        """Apply sorting to the filaments dictionary in-place."""
-        if not filaments:
-            return
-            
-        sort_key = self.main_window.sort_by.lower()
-        reverse = self.main_window.sort_order == 'desc'
-        
-        # Create a list of tuples (sort_key, filename) for sorting
-        items = []
-        for filename, data in filaments.items():
-            if sort_key == 'filename':
-                sort_value = filename.lower()
-            else:
-                sort_value = str(data.get(sort_key, '')).lower()
-            items.append((sort_value, filename, data))
-        
-        # Sort the items
-        items.sort(key=lambda x: x[0], reverse=reverse)
-        
-        # Rebuild the filaments dictionary in sorted order
-        filaments.clear()
-        for _, filename, data in items:
-            filaments[filename] = data
 
     def sort_filaments(self, column):
         """
@@ -177,7 +164,7 @@ class FilamentManagerApp:
 
     def on_filament_select(self, event=None):
         """Handle filament selection in the list."""
-        selected_items = self.main_window.filament_list.selection()
+        selected_items = self.main_window.get_selected_filenames()
         if not selected_items:
             self.main_window.clear_details_panel()
             return
@@ -198,13 +185,13 @@ class FilamentManagerApp:
         """
         Apply the current search filter to the filament list.
         
-        This method is typically called when the search criteria changes.
-        It triggers an update of the view with the filtered results.
-        
+        Debounced: the view is refreshed 250 ms after the last keystroke so
+        large libraries stay responsive while typing.
+
         Args:
             *args: Variable length argument list (unused, for callback compatibility).
         """
-        self.update_view()
+        self._search_timer.start(250)  # restarting the timer = debounce
 
     def add_filament(self):
         """
@@ -225,9 +212,9 @@ class FilamentManagerApp:
         
         Shows a warning if no filament is selected.
         """
-        selected_items = self.main_window.filament_list.selection()
+        selected_items = self.main_window.get_selected_filenames()
         if not selected_items:
-            messagebox.showwarning("No Selection", "Please select a filament to edit.")
+            QMessageBox.warning(self.root, "No Selection", "Please select a filament to edit.")
             return
         
         filename = selected_items[0]
@@ -237,21 +224,36 @@ class FilamentManagerApp:
             AddEditDialog(self.root, self, title=tr('edit_dialog_title'), filament_data=filament_data, original_filename=filename)
 
     def delete_filament(self):
-        """Delete the selected filament."""
-        selected_items = self.main_window.filament_list.selection()
+        """Delete the selected filament(s)."""
+        selected_items = self.main_window.get_selected_filenames()
         if not selected_items:
-            messagebox.showwarning(tr('no_filament_selected_msg'), tr('no_filament_selected_msg'))
+            QMessageBox.warning(self.root, tr('no_filament_selected_msg'), tr('no_filament_selected_msg'))
             return
 
-        filename = selected_items[0]
-        if messagebox.askyesno(tr('confirm_deletion_title'), tr('confirm_deletion_msg')):
+        if QMessageBox.question(self.root, tr('confirm_deletion_title'), tr('confirm_deletion_msg')) == QMessageBox.Yes:
             try:
-                self.data_manager.delete_filament(filename)
-                self.logger.info(f"Filament '{filename}' deleted successfully.")
+                # Snapshot file contents so the deletion can be undone
+                snapshots = [(fn, self.data_manager.get_file_bytes(fn))
+                             for fn in selected_items]
+                deleted = []
+                for filename in selected_items:
+                    if self.data_manager.delete_filament(filename):
+                        deleted.append(filename)
+                        self.logger.info(f"Filament '{filename}' deleted successfully.")
+                if deleted:
+                    if len(deleted) == 1:
+                        self.undo_manager.record({
+                            'type': 'delete', 'filename': deleted[0],
+                            'before': snapshots[0][1]})
+                    else:
+                        self.undo_manager.record({
+                            'type': 'delete_multi',
+                            'files': [(fn, data) for fn, data in snapshots
+                                      if fn in deleted]})
                 self.load_initial_data()
             except Exception as e:
-                self.logger.error(f"Failed to delete filament '{filename}': {e}")
-                messagebox.showerror(tr('error_title'), f"{tr('delete_error_msg')}\n{e}")
+                self.logger.error(f"Failed to delete filaments: {e}")
+                QMessageBox.critical(self.root, tr('error_title'), f"{tr('delete_error_msg')}\n{e}")
 
     def save_filament(self, data, original_filename=None):
         """
@@ -267,81 +269,246 @@ class FilamentManagerApp:
         """
         self.logger.info(f"Saving filament data. Original filename: {original_filename}")
         try:
-            self.data_manager.save_filament(data, original_filename)
+            # Snapshot previous content so the edit can be undone
+            before = (self.data_manager.get_file_bytes(original_filename)
+                      if original_filename else None)
+            filename = self.data_manager.save_filament(data, original_filename)
+            after = (self.data_manager.get_file_bytes(filename)
+                     if filename else None)
+            if original_filename and before is not None:
+                self.undo_manager.record({
+                    'type': 'edit', 'filename': filename,
+                    'before': before, 'after': after})
+            elif filename:
+                self.undo_manager.record({
+                    'type': 'add', 'filename': filename, 'after': after})
             self.logger.info("Filament saved successfully. Reloading data.")
             self.load_initial_data()
         except Exception as e:
             self.logger.error(f"Failed to save filament: {e}")
-            messagebox.showerror(tr('error_title'), f"{tr('save_error_msg')}\n{e}")
+            QMessageBox.critical(self.root, tr('error_title'), f"{tr('save_error_msg')}\n{e}")
+
+    # ------------------------------------------------------------------
+    # Undo / Redo
+    # ------------------------------------------------------------------
+    def undo(self):
+        """Undo the last data-changing action."""
+        description = self.undo_manager.undo()
+        if description:
+            self.update_view()
+            self.main_window.set_status(tr('undo_done', action=description))
+        else:
+            self.main_window.set_status(tr('nothing_to_undo'))
+
+    def redo(self):
+        """Redo the last undone action."""
+        description = self.undo_manager.redo()
+        if description:
+            self.update_view()
+            self.main_window.set_status(tr('redo_done', action=description))
+        else:
+            self.main_window.set_status(tr('nothing_to_redo'))
+
+    def undo_description(self):
+        """Return a description of the next undoable action, if any."""
+        return self.undo_manager.undo_description()
+
+    def redo_description(self):
+        """Return a description of the next redoable action, if any."""
+        return self.undo_manager.redo_description()
+
+    # ------------------------------------------------------------------
+    # Batch editing and column customization
+    # ------------------------------------------------------------------
+    def batch_edit_filaments(self):
+        """Open the batch edit dialog for all selected filaments."""
+        selected = self.main_window.get_selected_filenames()
+        if not selected:
+            QMessageBox.warning(self.root, tr('no_filament_selected_title'),
+                                tr('no_filament_selected_msg'))
+            return
+        updates = show_batch_edit_dialog(self.root, self, selected)
+        if not updates:
+            return
+        snapshots = [(fn, self.data_manager.get_file_bytes(fn)) for fn in selected]
+        updated, errors = self.data_manager.batch_update(selected, updates)
+        if updated:
+            self.undo_manager.record({'type': 'batch', 'files': snapshots,
+                                      'updates': updates})
+            self.update_view()
+            self.main_window.set_status(
+                tr('batch_applied_msg', count=updated))
+        if errors:
+            QMessageBox.warning(
+                self.root, tr('error_title'),
+                tr('batch_errors_msg', count=len(errors)))
+
+    def get_visible_columns(self):
+        """Return the ids of the currently visible list columns."""
+        return self.visible_columns
+
+    def set_column_visible(self, column_id: str, visible: bool):
+        """
+        Show or hide a column in the filament list and persist the choice.
+        
+        Args:
+            column_id: The column identifier.
+            visible: Whether the column should be visible.
+        """
+        if visible and column_id not in self.visible_columns:
+            self.visible_columns.append(column_id)
+        elif not visible and column_id in self.visible_columns:
+            self.visible_columns.remove(column_id)
+        if not self.visible_columns:
+            self.visible_columns = list(DEFAULT_VISIBLE_COLUMNS)
+        self.settings['visible_columns'] = self.visible_columns
+        self._save_settings()
+        self.main_window.apply_visible_columns()
+        self.update_view()
+
+    # ------------------------------------------------------------------
+    # Filament images
+    # ------------------------------------------------------------------
+    def get_filament_photo(self, image_name):
+        """Return the cached PhotoImage for a filament image, loading lazily."""
+        return self.image_cache.get(image_name)
+
+    def _current_image_filament(self):
+        """Return the filename of the filament shown in the details panel."""
+        if self.main_window._current_filename:
+            return self.main_window._current_filename
+        selection = self.main_window.get_selected_filenames()
+        return selection[0] if selection else None
+
+    def browse_filament_image(self):
+        """Open a file dialog to choose an image for the current filament."""
+        filename = self._current_image_filament()
+        if not filename:
+            QMessageBox.warning(self.root, tr('no_filament_selected_title'),
+                                tr('no_filament_selected_msg'))
+            return
+        path, _filter = QFileDialog.getOpenFileName(
+            self.root, tr('set_image'), '',
+            f"{tr('image_files')} (*.png *.gif *.jpg *.jpeg *.bmp *.webp);;"
+            "All files (*.*)")
+        if path:
+            self._set_filament_image(filename, path)
+
+    def on_image_dropped(self, file_path: str):
+        """
+        Handle an image file dropped onto the image panel.
+
+        Args:
+            file_path: Local path of the dropped image file.
+        """
+        filename = self._current_image_filament()
+        if not filename or not file_path:
+            return
+        self._set_filament_image(filename, file_path)
+
+    def _set_filament_image(self, filename: str, source_path: str):
+        """Store an image file for a filament and persist the reference."""
+        before = self.data_manager.get_file_bytes(filename)
+        image_name = image_manager.set_filament_image(filename, source_path)
+        if not image_name:
+            QMessageBox.critical(self.root, tr('error_title'), tr('image_error'))
+            return
+        self.image_cache.invalidate(image_name)
+        updated, _errors = self.data_manager.batch_update(
+            [filename], {'image': image_name})
+        if updated and before is not None:
+            self.undo_manager.record({
+                'type': 'batch', 'files': [(filename, before)],
+                'updates': {'image': image_name}})
+        self.main_window.set_status(tr('image_set_msg'))
+        self.show_details(filename)
+
+    def remove_filament_image(self):
+        """Remove the image associated with the current filament."""
+        filename = self._current_image_filament()
+        if not filename:
+            return
+        meta = self.data_manager.get_filament_metadata(filename) or {}
+        image_name = meta.get('image')
+        before = self.data_manager.get_file_bytes(filename)
+        self.data_manager.batch_update([filename], {'image': ''})
+        if image_name:
+            self.image_cache.invalidate(image_name)
+            image_manager.remove_filament_image(image_name)
+        if before is not None:
+            self.undo_manager.record({
+                'type': 'batch', 'files': [(filename, before)],
+                'updates': {'image': ''}})
+        self.main_window.set_status(tr('image_removed_msg'))
+        self.show_details(filename)
+
+    def show_dashboard(self):
+        """Open the statistics dashboard dialog."""
+        try:
+            from src.ui.dashboard import show_dashboard
+            show_dashboard(self.root, self)
+        except Exception as e:
+            self.logger.error(f"Error showing dashboard: {e}")
+            QMessageBox.critical(self.root, tr('error'), f"{tr('dashboard_error')}: {e}")
 
     def change_language(self, lang_code):
         """Change the application language and prompt for a restart."""
         self.logger.info(f"Language changed to {lang_code}.")
         set_language(lang_code)
-        messagebox.showinfo(
+        QMessageBox.information(
+            self.root,
             tr('language_change_title'),
             tr('language_change_msg')
         )
-        self.root.destroy()
+        self.main_window.close()
 
     def import_from_zip(self):
         """Import filament profiles from a zip archive."""
-        filepath = filedialog.askopenfilename(
-            title=tr('import_zip_title'),
-            filetypes=(("Zip files", "*.zip"), ("All files", "*.*"))
-        )
+        filepath, _filter = QFileDialog.getOpenFileName(
+            self.root, tr('import_zip_title'), '',
+            "Zip files (*.zip);;All files (*.*)")
         if not filepath:
             return
         try:
             self.data_manager.import_from_zip(filepath)
             self.reload_filaments()
-            messagebox.showinfo(tr('import_success_title'), tr('import_success_msg'))
+            QMessageBox.information(self.root, tr('import_success_title'), tr('import_success_msg'))
         except Exception as e:
             self.logger.error(f"Failed to import from zip: {e}")
-            messagebox.showerror(tr('import_error_title'), f"{tr('import_error_msg')}\n{e}")
+            QMessageBox.critical(self.root, tr('import_error_title'), f"{tr('import_error_msg')}\n{e}")
 
     def export_to_zip(self):
         """Export all filament profiles to a zip archive."""
-        filepath = filedialog.asksaveasfilename(
-            title=tr('export_zip_title'),
-            defaultextension=".zip",
-            filetypes=(("Zip files", "*.zip"), ("All files", "*.*"))
-        )
+        filepath, _filter = QFileDialog.getSaveFileName(
+            self.root, tr('export_zip_title'), '',
+            "Zip files (*.zip);;All files (*.*)")
         if not filepath:
             return
+        if not filepath.lower().endswith('.zip'):
+            filepath += '.zip'
         try:
             self.data_manager.export_to_zip(filepath)
-            messagebox.showinfo(tr('export_success_title'), tr('export_success_msg'))
+            QMessageBox.information(self.root, tr('export_success_title'), tr('export_success_msg'))
         except Exception as e:
             self.logger.error(f"Failed to export filaments: {e}")
-            messagebox.showerror(tr('export_error_title'), f"{tr('export_error_msg')}\n{e}")
-
-    def reload_filaments(self):
-        """Reload all filament data from disk."""
-        self.logger.info("Reloading filaments from disk.")
-        self.load_initial_data()
+            QMessageBox.critical(self.root, tr('export_error_title'), f"{tr('export_error_msg')}\n{e}")
 
     def _load_settings(self):
-        """Load application settings from file."""
-        default_settings = {
-            'dark_mode': True,
-            'language': 'en'
-        }
-        
-        if os.path.exists(self.settings_file):
-            try:
-                with open(self.settings_file, 'r') as f:
-                    return {**default_settings, **json.load(f)}
-            except Exception as e:
-                self.logger.error(f"Error loading settings: {e}")
-                return default_settings
-        return default_settings
-    
-    def _save_settings(self):
-        """Save current settings to file."""
+        """Load application settings from the JSON config file."""
         try:
-            with open(self.settings_file, 'w') as f:
-                json.dump(self.settings, f, indent=4)
+            return _config_load_settings()
+        except Exception as e:
+            self.logger.error(f"Error loading settings: {e}")
+            return {
+                'dark_mode': True,
+                'language': 'en',
+                'low_stock_threshold': 20.0,
+            }
+
+    def _save_settings(self):
+        """Save current settings to the JSON config file."""
+        try:
+            _config_save_settings(self.settings)
         except Exception as e:
             self.logger.error(f"Error saving settings: {e}")
     
@@ -355,9 +522,9 @@ class FilamentManagerApp:
     def _apply_theme(self):
         """Apply the current theme based on settings."""
         if self.dark_mode:
-            apply_dark_theme(self.root)
+            apply_dark_theme(self.app)
         else:
-            apply_light_theme(self.root)
+            apply_light_theme(self.app)
     
     def show_about(self):
         """Show the about dialog."""
@@ -384,21 +551,31 @@ class FilamentManagerApp:
     def show_settings(self):
         """Show the settings dialog."""
         def on_settings_saved(new_settings):
+            old_language = self.settings.get('language')
             # Update settings
             self.settings = new_settings
-            
+
             # Apply theme if changed
             if 'dark_mode' in new_settings and new_settings['dark_mode'] != self.dark_mode:
                 self.dark_mode = new_settings['dark_mode']
                 self._apply_theme()
-                
+
+            # Apply low stock threshold if changed
+            if 'low_stock_threshold' in new_settings:
+                try:
+                    self.low_stock_threshold = float(new_settings['low_stock_threshold'])
+                except (ValueError, TypeError):
+                    pass
+
             # Apply language if changed
-            if 'language' in new_settings and new_settings['language'] != self.settings.get('language'):
+            if 'language' in new_settings and new_settings['language'] != old_language:
                 set_language(new_settings['language'])
-                # Refresh the UI to show new language
-                self.main_window.destroy()
-                self.main_window = MainWindow(self.root, self)
-                self.main_window.pack(fill=tk.BOTH, expand=True)
+                # Rebuild the UI to show the new language
+                self.main_window.close()
+                self.main_window = MainWindow(None, self)
+                self.root = self.main_window
+                self.main_window.show()
+                self.update_view()
                 
             # Update backup settings if changed
             if 'backup' in new_settings:
@@ -454,15 +631,15 @@ class FilamentManagerApp:
             include_logs = self.backup_settings.get('include_logs', True)
             backup_path = self.backup_manager.create_backup(data_dir=data_dir, include_logs=include_logs)
             if backup_path:
-                messagebox.showinfo(tr('success'), tr('backup_created'))
+                QMessageBox.information(self.root, tr('success'), tr('backup_created'))
                 self.logger.info(f"Manual backup created: {backup_path}")
                 return True
             else:
-                messagebox.showerror(tr('error'), tr('backup_failed'))
+                QMessageBox.critical(self.root, tr('error'), tr('backup_failed'))
                 return False
         except Exception as e:
             self.logger.error(f"Error creating backup: {e}")
-            messagebox.showerror(tr('error'), f"{tr('backup_failed')}: {str(e)}")
+            QMessageBox.critical(self.root, tr('error'), f"{tr('backup_failed')}: {str(e)}")
             return False
     
     def restore_backup(self, backup_path=None):
@@ -474,38 +651,37 @@ class FilamentManagerApp:
         """
         try:
             if backup_path is None:
-                backup_path = filedialog.askopenfilename(
-                    title=tr('select_backup'),
-                    filetypes=[("ZIP files", "*.zip"), ("All files", "*.*")],
-                    initialdir=self.backup_settings['backup_dir']
-                )
+                backup_path, _filter = QFileDialog.getOpenFileName(
+                    self.root, tr('select_backup'),
+                    self.backup_settings['backup_dir'],
+                    "ZIP files (*.zip);;All files (*.*)")
                 if not backup_path:
                     return False
-            
+
             # Confirm before restoring
-            if not messagebox.askyesno(
-                tr('confirm'), 
-                tr('confirm_restore'),
-                parent=self.root
-            ):
+            if QMessageBox.question(
+                self.root,
+                tr('confirm'),
+                tr('confirm_restore')
+            ) != QMessageBox.Yes:
                 return False
-            
+
             # Perform the restore
             if self.backup_manager.restore_backup(backup_path):
-                messagebox.showinfo(tr('success'), tr('backup_restored'))
+                QMessageBox.information(self.root, tr('success'), tr('backup_restored'))
                 self.logger.info(f"Successfully restored from backup: {backup_path}")
-                
+
                 # Reload data after restore
                 self.data_manager = FilamentManager()
                 self.update_view()
                 return True
             else:
-                messagebox.showerror(tr('error'), tr('restore_failed'))
+                QMessageBox.critical(self.root, tr('error'), tr('restore_failed'))
                 return False
-                
+
         except Exception as e:
             self.logger.error(f"Error restoring backup: {e}")
-            messagebox.showerror(tr('error'), f"{tr('restore_failed')}: {str(e)}")
+            QMessageBox.critical(self.root, tr('error'), f"{tr('restore_failed')}: {str(e)}")
             return False
     
     def manage_backups(self):
@@ -515,7 +691,7 @@ class FilamentManagerApp:
             show_backup_dialog(self.root)
         except Exception as e:
             self.logger.error(f"Error opening backup dialog: {e}")
-            messagebox.showerror(tr('error'), f"Failed to open backup manager: {str(e)}")
+            QMessageBox.critical(self.root, tr('error'), f"Failed to open backup manager: {str(e)}")
     
     def update_backup_settings(self, new_settings):
         """
@@ -547,16 +723,18 @@ class FilamentManagerApp:
             from src.ui.dialogs.barcode_dialog import BarcodeDialog
             BarcodeDialog(self.root)
         except ImportError as e:
-            messagebox.showerror(
+            QMessageBox.critical(
+                self.root,
                 "Barcode Functionality Not Available",
                 "The barcode utility requires additional packages to be installed.\n\n"
                 "Please install the required packages by running:\n"
-                "pip install python-barcode Pillow"
+                "pip install python-barcode pyzbar Wand"
             )
             self.logger.error(f"Barcode utility not available: {e}")
         except Exception as e:
             self.logger.error(f"Error showing barcode utility: {e}")
-            messagebox.showerror(
+            QMessageBox.critical(
+                self.root,
                 tr('error'),
                 f"{tr('error_loading_barcode_utility')}: {str(e)}"
             )
@@ -572,20 +750,22 @@ class FilamentManagerApp:
             PriceTrackerDialog(self.root, filament_data)
         except Exception as e:
             self.logger.error(f"Error showing price tracker: {e}")
-            messagebox.showerror(
+            QMessageBox.critical(
+                self.root,
                 tr('error'),
                 f"{tr('error_loading_price_tracker')}: {str(e)}"
             )
-    
+
     def run(self):
         """
         Start the main application event loop.
-        
+
         This method should be called after initializing the application
         to begin processing user input and updating the UI.
         """
         try:
-            self.root.mainloop()
+            self.main_window.show()
+            self.app.exec()
         finally:
             # Create backup on exit if enabled
             if hasattr(self, 'backup_settings') and self.backup_settings.get('enabled', True) and self.backup_settings.get('backup_on_exit', True):

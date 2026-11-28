@@ -12,8 +12,13 @@ Version numbers follow the MAJOR.MINOR.PATCH format:
 
 An optional qualifier (alpha, beta, rc, etc.) can be added for pre-release versions.
 """
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from PySide6.QtWidgets import QWidget
+
 VERSION_MAJOR = 1
-VERSION_MINOR = 2
+VERSION_MINOR = 4
 VERSION_PATCH = 0
 
 # Additional version qualifiers
@@ -104,17 +109,18 @@ def check_version_compatibility(min_version: str) -> bool:
 
 # Expose version as a module-level attribute for easy access
 
-def show_version(root: 'tk.Tk') -> None:
+def show_version(root: 'QWidget') -> None:
     """
     Display the current version in a modal message box.
-    
+
     Args:
-        root: The parent Tkinter window for the message box.
-        
+        root: The parent widget for the message box.
+
     This creates a simple dialog showing the application version to the user.
     The dialog is modal and must be dismissed before continuing to use the application.
     """
-    from tkinter import messagebox
-    messagebox.showinfo("Version", f"Current version: {get_version()}")
+    from PySide6.QtWidgets import QMessageBox
+    QMessageBox.information(
+        root, "Version", f"Current version: {get_version()}")
 
 __version__ = get_version()

@@ -12,7 +12,7 @@ import zipfile
 
 from src.config import backup_config, PROJECT_ROOT, LOG_DIR, FDM_DIR, CONFIG_DIR, SETTINGS_FILE
 from src.utils.error_logger import ErrorLogger
-from src.version_info import get_version
+from src.version import get_version
 
 class BackupService:
     """
@@ -129,7 +129,7 @@ class BackupService:
                     raise ValueError("Invalid backup: missing metadata")
                 
                 with open(metadata_path, 'r') as f:
-                    metadata = json.load(f)
+                    json.load(f)  # validate metadata JSON is well-formed
                 
                 # Restore each directory
                 for item in os.listdir(temp_dir):

@@ -1,153 +1,222 @@
 """
 Theme configuration for the 3D Filament Manager application.
 
-This module provides functions to apply different visual themes to the Tkinter-based
-user interface, including light and dark modes. The theming is applied consistently
-across all Tkinter and ttk widgets to ensure a cohesive look and feel.
-
-The module uses the 'clam' theme as a base for dark mode and the default theme
-for light mode, with custom styling for various widgets.
+This module provides functions to apply light and dark visual themes to the
+PySide6-based user interface using Qt Style Sheets (QSS). The theming is
+applied consistently across all widgets to ensure a cohesive look and feel.
 """
-import tkinter as tk
-from tkinter import ttk
 
-def apply_dark_theme(root):
+DARK_STYLESHEET = """
+QWidget {
+    background-color: #2b2b2b;
+    color: #ffffff;
+    selection-background-color: #1e88e5;
+    selection-color: #ffffff;
+}
+QMainWindow::separator {
+    background: #1e88e5;
+    width: 4px;
+}
+QMenuBar {
+    background-color: #2b2b2b;
+    color: #ffffff;
+}
+QMenuBar::item:selected {
+    background-color: #3b3b3b;
+}
+QMenu {
+    background-color: #2b2b2b;
+    color: #ffffff;
+    border: 1px solid #3b3b3b;
+}
+QMenu::item:selected {
+    background-color: #1e88e5;
+}
+QMenu::item:disabled {
+    color: #777777;
+}
+QPushButton {
+    background-color: #3b3b3b;
+    color: #ffffff;
+    border: 1px solid #555555;
+    border-radius: 3px;
+    padding: 5px 12px;
+}
+QPushButton:hover {
+    background-color: #4b4b4b;
+}
+QPushButton:pressed {
+    background-color: #1e88e5;
+}
+QPushButton:disabled {
+    color: #777777;
+    background-color: #333333;
+}
+QPushButton#redButton {
+    background-color: #c62828;
+    color: #ffffff;
+    font-weight: bold;
+}
+QPushButton#redButton:hover {
+    background-color: #e53935;
+}
+QLineEdit, QSpinBox, QDoubleSpinBox, QComboBox, QPlainTextEdit, QTextEdit, QTextBrowser {
+    background-color: #3b3b3b;
+    color: #ffffff;
+    border: 1px solid #555555;
+    border-radius: 2px;
+    padding: 3px;
+}
+QComboBox QAbstractItemView {
+    background-color: #3b3b3b;
+    color: #ffffff;
+    selection-background-color: #1e88e5;
+}
+QTableWidget {
+    background-color: #3b3b3b;
+    alternate-background-color: #353535;
+    color: #ffffff;
+    gridline-color: #4b4b4b;
+    border: none;
+}
+QTableWidget::item:selected {
+    background-color: #1e88e5;
+    color: #ffffff;
+}
+QHeaderView::section {
+    background-color: #3b3b3b;
+    color: #ffffff;
+    padding: 4px;
+    border: none;
+    border-right: 1px solid #4b4b4b;
+    border-bottom: 1px solid #4b4b4b;
+}
+QTabWidget::pane {
+    border: 1px solid #3b3b3b;
+}
+QTabBar::tab {
+    background-color: #2b2b2b;
+    color: #ffffff;
+    padding: 6px 14px;
+    border: 1px solid #3b3b3b;
+}
+QTabBar::tab:selected {
+    background-color: #1e88e5;
+}
+QTabBar::tab:hover:!selected {
+    background-color: #3b3b3b;
+}
+QGroupBox {
+    border: 1px solid #555555;
+    border-radius: 4px;
+    margin-top: 8px;
+    padding-top: 10px;
+}
+QGroupBox::title {
+    subcontrol-origin: margin;
+    left: 8px;
+    color: #ffffff;
+}
+QStatusBar {
+    background-color: #2b2b2b;
+    color: #ffffff;
+}
+QScrollBar:vertical {
+    background: #2b2b2b;
+    width: 12px;
+}
+QScrollBar::handle:vertical {
+    background: #4b4b4b;
+    min-height: 20px;
+    border-radius: 6px;
+}
+QScrollBar:horizontal {
+    background: #2b2b2b;
+    height: 12px;
+}
+QScrollBar::handle:horizontal {
+    background: #4b4b4b;
+    min-width: 20px;
+    border-radius: 6px;
+}
+QScrollBar::add-line, QScrollBar::sub-line {
+    height: 0px;
+    width: 0px;
+}
+QToolTip {
+    background-color: #3b3b3b;
+    color: #ffffff;
+    border: 1px solid #555555;
+}
+QProgressDialog, QMessageBox, QDialog {
+    background-color: #2b2b2b;
+}
+"""
+
+LIGHT_STYLESHEET = """
+QPushButton#redButton {
+    background-color: #c62828;
+    color: #ffffff;
+    font-weight: bold;
+}
+QPushButton#redButton:hover {
+    background-color: #e53935;
+}
+QTableWidget::item:selected {
+    background-color: #0078d7;
+    color: #ffffff;
+}
+QHeaderView::section {
+    background-color: #f0f0f0;
+    padding: 4px;
+    border: none;
+    border-right: 1px solid #d0d0d0;
+    border-bottom: 1px solid #d0d0d0;
+}
+"""
+
+
+def apply_dark_theme(app) -> None:
     """
-    Apply a dark theme to the application.
-    
-    This function configures all Tkinter and ttk widgets to use a dark color scheme
-    with light text. The theme is designed to be easy on the eyes in low-light
-    conditions.
-    
+    Apply the dark theme to the application.
+
     Args:
-        root: The root Tkinter window to apply the theme to.
-        
-    The dark theme includes:
-    - Dark background colors (#2b2b2b)
-    - Light text colors (#ffffff)
-    - Blue accent color (#1e88e5)
-    - Styled buttons, entries, comboboxes, and treeview widgets
-    - Custom styling for notebook tabs and other UI elements
+        app: The QApplication (or any widget) to apply the stylesheet to.
     """
-    # Background colors
-    bg_color = "#2b2b2b"
-    fg_color = "#ffffff"
-    accent_color = "#1e88e5"
-    
-    # Configure the main window
-    root.configure(bg=bg_color)
-    
-    # Create and configure ttk style
-    style = ttk.Style(root)
-    style.theme_use('clam')  # Use a theme that supports ttk styles
-    
-    # Configure the main frame style
-    style.configure('.',
-                  background=bg_color,
-                  foreground=fg_color,
-                  fieldbackground=bg_color,
-                  selectbackground=accent_color,
-                  selectforeground=fg_color,
-                  insertcolor=fg_color,
-                  troughcolor=bg_color,
-                  highlightthickness=0,
-                  borderwidth=0)
-    
-    # Configure TFrame
-    style.configure('TFrame', background=bg_color)
-    
-    # Configure TLabel
-    style.configure('TLabel',
-                   background=bg_color,
-                   foreground=fg_color)
-    
-    # Configure TButton
-    style.configure('TButton',
-                   background=bg_color,
-                   foreground=fg_color,
-                   borderwidth=1,
-                   relief='flat')
-    style.map('TButton',
-             background=[('active', '#3b3b3b')],
-             foreground=[('active', fg_color)])
-    
-    # Configure TEntry
-    style.configure('TEntry',
-                   fieldbackground='#3b3b3b',
-                   foreground=fg_color,
-                   insertcolor=fg_color)
-    
-    # Configure TCombobox
-    style.configure('TCombobox',
-                   fieldbackground='#3b3b3b',
-                   background=bg_color,
-                   foreground=fg_color,
-                   arrowcolor=fg_color)
-    style.map('TCombobox',
-             fieldbackground=[('readonly', '#3b3b3b')],
-             selectbackground=[('readonly', '!focus', bg_color)],
-             selectforeground=[('readonly', '!focus', fg_color)])
-    
-    # Configure TNotebook
-    style.configure('TNotebook', background=bg_color)
-    style.configure('TNotebook.Tab',
-                   background=bg_color,
-                   foreground=fg_color,
-                   padding=[10, 5])
-    style.map('TNotebook.Tab',
-             background=[('selected', '#1e88e5'), ('active', '#3b3b3b')],
-             foreground=[('selected', fg_color), ('active', fg_color)])
-    
-    # Configure Treeview
-    style.configure('Treeview',
-                   background='#3b3b3b',
-                   foreground=fg_color,
-                   fieldbackground=bg_color,
-                   borderwidth=0)
-    style.map('Treeview',
-             background=[('selected', accent_color)],
-             foreground=[('selected', fg_color)])
-    
-    # Configure Treeview Heading
-    style.configure('Treeview.Heading',
-                   background='#3b3b3b',
-                   foreground=fg_color,
-                   relief='flat')
-    style.map('Treeview.Heading',
-             background=[('active', '#4b4b4b')])
+    app.setStyleSheet(DARK_STYLESHEET)
 
-def get_theme():
+
+def apply_light_theme(app) -> None:
     """
-    Get the current theme settings.
-    
+    Apply the light theme to the application.
+
+    Args:
+        app: The QApplication (or any widget) to apply the stylesheet to.
+    """
+    app.setStyleSheet(LIGHT_STYLESHEET)
+
+
+def get_theme() -> dict:
+    """
+    Get the current theme color settings.
+
     Returns:
-        dict: A dictionary containing the current theme settings.
+        dict: A dictionary containing the theme color palettes.
     """
     return {
         'dark_mode': {
             'bg': '#2b2b2b',
             'fg': '#ffffff',
             'accent': '#1e88e5',
-            'entry_bg': '#3c3c3c',
-            'button_bg': '#3c3c3c',
+            'entry_bg': '#3b3b3b',
+            'button_bg': '#3b3b3b',
             'button_fg': '#ffffff',
             'button_active_bg': '#1e88e5',
             'button_active_fg': '#ffffff',
-            'tree_bg': '#3c3c3c',
+            'tree_bg': '#3b3b3b',
             'tree_fg': '#ffffff',
             'tree_selected_bg': '#1e88e5',
             'tree_selected_fg': '#ffffff',
-            'tree_heading_bg': '#2b2b2b',
-            'tree_heading_fg': '#ffffff',
-            'tree_heading_active_bg': '#1e88e5',
-            'tree_heading_active_fg': '#ffffff',
-            'tab_bg': '#2b2b2b',
-            'tab_fg': '#ffffff',
-            'tab_selected_bg': '#1e88e5',
-            'tab_selected_fg': '#ffffff',
-            'tab_active_bg': '#1e88e5',
-            'tab_active_fg': '#ffffff',
-            'tab_active_fill': '#1e88e5',
         },
         'light_mode': {
             'bg': '#f0f0f0',
@@ -162,99 +231,5 @@ def get_theme():
             'tree_fg': '#000000',
             'tree_selected_bg': '#0078d7',
             'tree_selected_fg': '#ffffff',
-            'tree_heading_bg': '#f0f0f0',
-            'tree_heading_fg': '#000000',
-            'tree_heading_active_bg': '#e0e0e0',
-            'tree_heading_active_fg': '#000000',
-            'tab_bg': '#f0f0f0',
-            'tab_fg': '#000000',
-            'tab_selected_bg': '#ffffff',
-            'tab_selected_fg': '#000000',
-            'tab_active_bg': '#e0e0e0',
-            'tab_active_fg': '#000000',
-            'tab_active_fill': '#ffffff',
-        }
+        },
     }
-
-def apply_light_theme(root):
-    """
-    Apply a light theme to the application.
-    
-    This function resets the application to use the default Tkinter/ttk theme,
-    which provides a light color scheme with dark text. This is the default
-    appearance of the application.
-    
-    Args:
-        root: The root Tkinter window to apply the theme to.
-        
-    The light theme uses the system's default Tkinter theme with minimal
-    custom styling to ensure a clean, native look across different platforms.
-    """
-    # Get theme settings
-    theme = get_theme()['light_mode']
-    
-    # Reset to default theme
-    style = ttk.Style(root)
-    style.theme_use('default')
-    
-    # Apply theme to root window
-    root.configure(bg=theme['bg'])
-    
-    # Configure base styles
-    style.configure('.',
-                  background=theme['bg'],
-                  foreground=theme['fg'],
-                  fieldbackground=theme['entry_bg'],
-                  selectbackground=theme['accent'],
-                  selectforeground=theme['tree_selected_fg'],
-                  insertcolor=theme['fg'])
-    
-    # Configure specific widgets
-    style.configure('TButton',
-                  background=theme['button_bg'],
-                  foreground=theme['button_fg'])
-    
-    style.map('TButton',
-             background=[('active', theme['button_active_bg'])],
-             foreground=[('active', theme['button_active_fg'])])
-    
-    style.map('TEntry',
-             fieldbackground=[('readonly', theme['bg'])])
-    
-    style.map('TCombobox',
-             fieldbackground=[('readonly', theme['entry_bg'])],
-             selectbackground=[('readonly', theme['accent'])],
-             selectforeground=[('readonly', theme['tree_selected_fg'])])
-    
-    style.configure('Treeview',
-                  background=theme['tree_bg'],
-                  fieldbackground=theme['tree_bg'],
-                  foreground=theme['tree_fg'])
-    
-    style.map('Treeview',
-             background=[('selected', theme['tree_selected_bg'])],
-             foreground=[('selected', theme['tree_selected_fg'])])
-    
-    style.configure('Treeview.Heading',
-                  background=theme['tree_heading_bg'],
-                  foreground=theme['tree_heading_fg'],
-                  relief='flat')
-    
-    style.map('Treeview.Heading',
-             background=[('active', theme['tree_heading_active_bg'])],
-             foreground=[('active', theme['tree_heading_active_fg'])])
-    
-    style.configure('TNotebook',
-                  background=theme['bg'])
-    
-    style.configure('TNotebook.Tab',
-                  background=theme['tab_bg'],
-                  foreground=theme['tab_fg'],
-                  padding=[10, 5])
-    
-    style.map('TNotebook.Tab',
-             background=[('selected', theme['tab_selected_bg']),
-                       ('active', theme['tab_active_bg'])],
-             foreground=[('selected', theme['tab_selected_fg']),
-                       ('active', theme['tab_active_fg'])],
-             expand=[('selected', [1, 1, 1, 0])])

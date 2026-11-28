@@ -1,17 +1,70 @@
 import os
+import re
 import xml.etree.ElementTree as ET
 from datetime import datetime
-import shutil
 import logging
 from typing import Dict, Any, Tuple, List, Set, Optional
 import zipfile
-import math
-from collections import defaultdict
-from functools import lru_cache
+from collections import defaultdict, OrderedDict
 import threading
 
 from ..config import FDM_DIR
 from ..utils.error_logger import ErrorLogger
+
+# XML namespace used by .fdm_material files (Cura/Ultimaker format)
+FDM_NAMESPACE = "http://www.ultimaker.com/material"
+ET.register_namespace('', FDM_NAMESPACE)
+
+# Scalar fields parsed for every filament during metadata load.
+# Maps a metadata key to the tag searched inside the raw file text.
+_METADATA_FIELDS = {
+    'brand': 'brand',
+    'material': 'material',
+    'color': 'color',
+    'label': 'label',
+    'color_code': 'color_code',
+    'description': 'description',
+    'diameter': 'diameter',
+    'density': 'density',
+    'weight': 'weight',
+    'initial_quantity': 'initial_quantity',
+    'used_quantity': 'used_quantity',
+    'cost_per_kg': 'cost_per_kg',
+    'last_used': 'last_used',
+    'image': 'image',
+    'vendor': 'vendor',
+}
+
+_NUMERIC_FIELDS = {'diameter', 'density', 'weight', 'initial_quantity',
+                   'used_quantity', 'cost_per_kg'}
+
+
+def _local_name(tag: str) -> str:
+    """Return the local part of a possibly namespaced XML tag."""
+    return tag.rsplit('}', 1)[-1] if '}' in tag else tag
+
+
+def _find_child(element: ET.Element, name: str) -> Optional[ET.Element]:
+    """Find a direct child element by local tag name, ignoring namespaces."""
+    for child in element:
+        if _local_name(child.tag) == name:
+            return child
+    return None
+
+
+def _extract_tag(text: str, tag: str) -> Optional[str]:
+    """Extract the text content of the first <tag>...</tag> occurrence."""
+    match = re.search(rf'<{tag}[^>]*>(.*?)</{tag}>', text, re.DOTALL | re.IGNORECASE)
+    return match.group(1).strip() if match else None
+
+
+def _to_float(value: Any, default: float = 0.0) -> float:
+    """Safely convert a value to float."""
+    try:
+        return float(value)
+    except (ValueError, TypeError):
+        return default
+
 
 class SearchIndex:
     """
@@ -49,6 +102,24 @@ class SearchIndex:
                     word = ''.join(c for c in word if c.isalnum())
                     if word:  # Only index non-empty words
                         self.term_index[word].add(filename)
+
+    def unindex_filament(self, filename: str, data: Dict[str, Any]) -> None:
+        """
+        Remove a filament's terms from the search index.
+        
+        Args:
+            filename: Name of the file being removed.
+            data: The filament data whose terms should be removed.
+        """
+        for field in self.fields:
+            if field in data and data[field]:
+                text = str(data[field]).lower()
+                for word in text.split():
+                    word = ''.join(c for c in word if c.isalnum())
+                    if word and word in self.term_index:
+                        self.term_index[word].discard(filename)
+                        if not self.term_index[word]:
+                            del self.term_index[word]
     
     def search(self, query: str) -> Set[str]:
         """
@@ -87,6 +158,7 @@ class FilamentManager:
     - Loading and parsing filament data from XML files
     - Caching frequently accessed data for performance
     - Searching and filtering filaments
+    - Batch updates and low-stock inventory queries
     - Importing/exporting filament profiles
     
     Attributes:
@@ -95,8 +167,9 @@ class FilamentManager:
         filament_cache: LRU cache of fully parsed filament data.
         search_index: SearchIndex instance for text search.
         cache_size: Maximum number of filaments to keep in memory.
+        data_version: Monotonic counter incremented on every data mutation.
     """
-
+    
     def __init__(self, cache_size: int = 200):
         """
         Initialize the FilamentManager with an optional cache size.
@@ -106,11 +179,17 @@ class FilamentManager:
         """
         self.logger = logging.getLogger(__name__)
         self.filament_metadata: Dict[str, Dict[str, Any]] = {}  # filename -> basic metadata
-        self.filament_cache: Dict[str, Dict[str, Any]] = {}      # filename -> full data
+        self.filament_cache: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()  # LRU cache
+        self._cache_mtimes: Dict[str, float] = {}               # filename -> cached mtime
         self.search_index = SearchIndex()
         self.cache_size = cache_size
+        self.data_version = 0  # incremented on every mutation; used for UI cache invalidation
         self._lock = threading.RLock()  # For thread safety
         self._load_metadata()  # Fast initial load of just metadata
+
+    def _bump_version(self) -> None:
+        """Increment the data version to invalidate derived caches."""
+        self.data_version += 1
 
     def _load_metadata(self) -> Tuple[int, int]:
         """
@@ -130,6 +209,8 @@ class FilamentManager:
                 return 0, 0
 
             self.filament_metadata = {}
+            self.filament_cache.clear()
+            self._cache_mtimes.clear()
             corrupted_files = []
             filenames = [f for f in os.listdir(FDM_DIR) 
                         if f.lower().endswith('.fdm_material') or f.lower().endswith('.xml')]
@@ -137,16 +218,13 @@ class FilamentManager:
             self.logger.info(f"Found {len(filenames)} filament files in {FDM_DIR}.")
 
             for filename in filenames:
-                self.logger.info(f"Processing file: {filename}")
-                if not (filename.lower().endswith('.xml') or filename.lower().endswith('.fdm_material')):
-                    self.logger.info(f"Skipping non-profile file: {filename}")
-                    continue
-
                 filepath = os.path.join(FDM_DIR, filename)
-                self.logger.info(f"Attempting to parse: {filepath}")
                 metadata = self._parse_metadata(filepath, filename)
 
                 if metadata:
+                    old = self.filament_metadata.get(filename)
+                    if old:
+                        self.search_index.unindex_filament(filename, old)
                     self.filament_metadata[filename] = metadata
                     # Index for search
                     self.search_index.index_filament(filename, metadata)
@@ -161,6 +239,11 @@ class FilamentManager:
     def _parse_metadata(self, filepath: str, filename: str) -> Optional[Dict[str, Any]]:
         """Parse just the metadata from a filament file.
         
+        Filament files are small (a few KB), so the whole file is read once and
+        scalar fields are extracted with regexes. This handles both the
+        Cura/Ultimaker ``fdmmaterial`` schema and files previously written by
+        this application, regardless of XML namespaces.
+        
         Args:
             filepath: Full path to the filament file
             filename: Just the filename (without path)
@@ -169,115 +252,60 @@ class FilamentManager:
             Dictionary with metadata or None if parsing failed
         """
         try:
-            # Initialize default metadata
-            metadata = {
+            metadata: Dict[str, Any] = {
                 'filename': filename,
                 'path': filepath,
-                'brand': '',
-                'material': '',
-                'color': '',
-                'diameter': 1.75,  # Default diameter
                 'last_modified': os.path.getmtime(filepath)
             }
             
-            # First, try to parse as XML with error handling
             try:
-                # Quick parse just the first part of the file for efficiency
                 with open(filepath, 'r', encoding='utf-8') as f:
-                    content = ''
-                    for _ in range(50):  # Only read first 50 lines for metadata
-                        line = f.readline()
-                        if not line:
-                            break
-                        content += line
-                        if '</metadata>' in line:
-                            break
-                
-                # Try to parse the XML content
-                if not content.strip():
-                    self.logger.warning(f"Empty file: {filename}")
-                    return metadata  # Return minimal metadata for empty files
-                
-                # Parse just the metadata section with error handling
-                try:
-                    # Try to find the metadata section
-                    metadata_start = content.find('<metadata>')
-                    metadata_end = content.find('</metadata>')
-                    
-                    if metadata_start == -1 or metadata_end == -1:
-                        self.logger.warning(f"No metadata section found in {filename}")
-                        return metadata  # Return minimal metadata if no metadata section
-                        
-                    # Extract just the metadata section
-                    metadata_xml = content[metadata_start:metadata_end + len('</metadata>')]
-                    
-                    # Parse the XML
-                    root = ET.fromstring(metadata_xml)
-                    
-                    # Extract basic info from metadata
-                    for child in root:
-                        if child.tag == 'metadata' or child.tag == 'name':
-                            for field in child:
-                                if field.tag == 'brand':
-                                    metadata['brand'] = field.text or ''
-                                elif field.tag == 'material':
-                                    metadata['material'] = field.text or ''
-                                elif field.tag == 'color':
-                                    metadata['color'] = field.text or ''
-                                elif field.tag == 'diameter':
-                                    try:
-                                        metadata['diameter'] = float(field.text or '1.75')
-                                    except (ValueError, TypeError):
-                                        metadata['diameter'] = 1.75
-                    
-                    return metadata
-                    
-                except ET.ParseError as e:
-                    self.logger.warning(f"XML parse error in {filename}: {str(e)}")
-                    # Fall through to regex parsing
-                
-                # If we get here, XML parsing failed - try to extract with regex as fallback
-                import re
-                
-                # Try to extract basic info with regex
-                brand_match = re.search(r'<brand>(.*?)</brand>', content, re.IGNORECASE | re.DOTALL)
-                if brand_match:
-                    metadata['brand'] = brand_match.group(1).strip()
-                    
-                material_match = re.search(r'<material>(.*?)</material>', content, re.IGNORECASE | re.DOTALL)
-                if material_match:
-                    metadata['material'] = material_match.group(1).strip()
-                    
-                color_match = re.search(r'<color>(.*?)</color>', content, re.IGNORECASE | re.DOTALL)
-                if color_match:
-                    metadata['color'] = color_match.group(1).strip()
-                    
-                diameter_match = re.search(r'<diameter>(.*?)</diameter>', content, re.IGNORECASE | re.DOTALL)
-                if diameter_match:
-                    try:
-                        metadata['diameter'] = float(diameter_match.group(1).strip())
-                    except (ValueError, TypeError):
-                        pass  # Keep default diameter
-                
-                return metadata
-                
+                    content = f.read()
             except Exception as e:
-                self.logger.warning(f"Error reading file {filename}: {str(e)}")
-                return metadata  # Return minimal metadata on read errors
-                
+                self.logger.warning(f"Error reading file {filename}: {e}")
+                return metadata
+            
+            if not content.strip():
+                self.logger.warning(f"Empty file: {filename}")
+                return metadata
+            
+            # Extract scalar fields
+            for key, tag in _METADATA_FIELDS.items():
+                value = _extract_tag(content, tag)
+                if value is not None:
+                    if key in _NUMERIC_FIELDS:
+                        metadata[key] = _to_float(value, 1.75 if key == 'diameter' else 0.0)
+                    else:
+                        metadata[key] = value
+            
+            metadata.setdefault('brand', '')
+            metadata.setdefault('material', '')
+            metadata.setdefault('color', '')
+            metadata.setdefault('diameter', 1.75)
+            
+            # Compute remaining quantity from usage data when available
+            initial = _to_float(metadata.get('initial_quantity'), 0.0)
+            used = _to_float(metadata.get('used_quantity'), 0.0)
+            if 'initial_quantity' in metadata or 'used_quantity' in metadata:
+                metadata['remaining_quantity'] = max(initial - used, 0.0)
+            elif 'weight' in metadata:
+                # Spools that only declare their net weight are considered full
+                metadata['remaining_quantity'] = _to_float(metadata.get('weight'), 0.0)
+                metadata.setdefault('initial_quantity', metadata['remaining_quantity'])
+                metadata.setdefault('used_quantity', 0.0)
+            
+            return metadata
+            
         except Exception as e:
-            self.logger.error(f"Unexpected error parsing {filename}: {str(e)}", exc_info=True)
-            return None  # Return None for critical errors
-                
-        except Exception as e:
-            self.logger.error(f"Error parsing metadata from {filename}: {e}")
+            self.logger.error(f"Unexpected error parsing {filename}: {e}", exc_info=True)
             return None
 
     def get_filament(self, filename: str) -> Optional[Dict[str, Any]]:
         """
         Retrieve a filament's full data, loading it if not in cache.
         
-        Implements lazy loading of filament data with LRU caching.
+        Implements lazy loading of filament data with LRU caching. Cached
+        entries are invalidated automatically when the file on disk changes.
         
         Args:
             filename: Name of the filament file to retrieve.
@@ -286,16 +314,26 @@ class FilamentManager:
             Dictionary containing the filament's data, or None if not found.
         """
         with self._lock:
-            # Check if we have the full data in cache
+            filepath = os.path.join(FDM_DIR, filename)
+            
+            # Check if we have the full data in cache (and it is still fresh)
             if filename in self.filament_cache:
-                return self.filament_cache[filename]
+                try:
+                    current_mtime = os.path.getmtime(filepath)
+                except OSError:
+                    current_mtime = None
+                if current_mtime is not None and current_mtime == self._cache_mtimes.get(filename):
+                    self.filament_cache.move_to_end(filename)
+                    return self.filament_cache[filename]
+                # Stale cache entry
+                del self.filament_cache[filename]
+                self._cache_mtimes.pop(filename, None)
             
             # Check if we have metadata for this file
             if filename not in self.filament_metadata:
                 return None
                 
             # Load the full data
-            filepath = os.path.join(FDM_DIR, filename)
             try:
                 tree = ET.parse(filepath)
                 root = tree.getroot()
@@ -303,11 +341,15 @@ class FilamentManager:
                 # Parse the full data
                 data = self._parse_filament_data(root, filename, filepath)
                 if data:
-                    # Add to cache (with LRU eviction if needed)
+                    # Merge in metadata fields already computed
+                    data.update({k: v for k, v in self.filament_metadata[filename].items()
+                                 if k not in data or data[k] in ('', None)})
+                    # Add to cache (with LRU eviction)
                     if len(self.filament_cache) >= self.cache_size:
-                        # Remove the oldest item (FIFO for simplicity)
-                        self.filament_cache.pop(next(iter(self.filament_cache)))
+                        evicted, _ = self.filament_cache.popitem(last=False)
+                        self._cache_mtimes.pop(evicted, None)
                     self.filament_cache[filename] = data
+                    self._cache_mtimes[filename] = os.path.getmtime(filepath)
                     return data
             except Exception as e:
                 ErrorLogger.log_error(e, {"context": f"Error loading filament {filename}", "filepath": filepath})
@@ -361,7 +403,9 @@ class FilamentManager:
         """
         Parse the full filament data from an XML element.
         
-        Extracts detailed information including metadata and settings.
+        Extracts detailed information including metadata, properties, usage and
+        settings. Matching is done on local tag names so namespaced documents
+        (Cura .fdm_material) and legacy app-saved files are both supported.
         
         Args:
             root: Root XML element of the filament data.
@@ -371,63 +415,101 @@ class FilamentManager:
         Returns:
             Dictionary containing the parsed filament data.
         """
-        data = {
+        data: Dict[str, Any] = {
             'filename': filename,
             'path': filepath,
-            'brand': '',
-            'material': '',
-            'color': '',
-            'diameter': 1.75,
             'settings': {}
         }
         
         def get_text(element, default=''):
-            """
-            Safely extract text from an XML element.
-            
-            Args:
-                element: XML element to extract text from.
-                default: Default value to return if element is None or has no text.
-                
-            Returns:
-                The element's text content or the default value.
-            """
-            return element.text if element is not None and element.text else default
+            """Safely extract text from an XML element."""
+            return element.text.strip() if element is not None and element.text else default
         
-        # Parse metadata
-        metadata = root.find('metadata')
+        # Parse metadata section
+        metadata = _find_child(root, 'metadata')
         if metadata is not None:
-            name = metadata.find('name')
+            name = _find_child(metadata, 'name')
             if name is not None:
-                for name_part in name:
-                    if name_part.tag == 'brand':
-                        data['brand'] = get_text(name_part)
-                    elif name_part.tag == 'material':
-                        data['material'] = get_text(name_part)
-                    elif name_part.tag == 'color':
-                        data['color'] = get_text(name_part)
-            
-            diameter = metadata.find('diameter')
-            if diameter is not None:
-                try:
-                    data['diameter'] = float(get_text(diameter, '1.75'))
-                except (ValueError, TypeError):
-                    data['diameter'] = 1.75
+                for part in name:
+                    tag = _local_name(part.tag)
+                    if tag in ('brand', 'material', 'color', 'label'):
+                        data[tag] = get_text(part)
+            for tag in ('color_code', 'description', 'image', 'vendor'):
+                elem = _find_child(metadata, tag)
+                if elem is not None:
+                    data[tag] = get_text(elem)
         
-        # Parse settings
-        settings = root.find('settings')
+        # Top-level <name> (legacy app-saved files)
+        top_name = _find_child(root, 'name')
+        if top_name is not None:
+            for part in top_name:
+                tag = _local_name(part.tag)
+                if tag in ('brand', 'material', 'color', 'label'):
+                    data[tag] = get_text(part)
+        
+        # Properties section
+        properties = _find_child(root, 'properties')
+        if properties is not None:
+            for prop in properties:
+                tag = _local_name(prop.tag)
+                if tag in ('diameter', 'density', 'weight'):
+                    data[tag] = _to_float(get_text(prop), 1.75 if tag == 'diameter' else 0.0)
+        
+        # Usage section
+        usage = _find_child(root, 'usage')
+        if usage is not None:
+            for elem in usage:
+                tag = _local_name(elem.tag)
+                if tag in ('initial_quantity', 'used_quantity', 'cost_per_kg'):
+                    data[tag] = _to_float(get_text(elem), 0.0)
+                elif tag in ('last_used', 'currency', 'purchase_url'):
+                    data[tag] = get_text(elem)
+            initial = _to_float(data.get('initial_quantity'), 0.0)
+            used = _to_float(data.get('used_quantity'), 0.0)
+            data['remaining_quantity'] = max(initial - used, 0.0)
+        
+        # Custom section (extra fields written by this application)
+        custom = _find_child(root, 'custom')
+        if custom is not None:
+            for field in custom:
+                if _local_name(field.tag) == 'field' and field.get('name'):
+                    data[field.get('name')] = get_text(field)
+        
+        # Settings section: <setting key="...">value</setting>
+        settings = _find_child(root, 'settings')
         if settings is not None:
-            for setting in settings:
-                if setting.tag and setting.text:
-                    data['settings'][setting.tag] = setting.text
+            slicer_lines = []
+            for setting in settings.iter():
+                if _local_name(setting.tag) == 'setting' and setting.get('key'):
+                    key = setting.get('key')
+                    value = get_text(setting)
+                    data['settings'][key] = value
+                    slicer_lines.append(f"{key}: {value}")
+                elif _local_name(setting.tag) == 'note':
+                    slicer_lines.append(get_text(setting))
+            if slicer_lines:
+                data['slicer_settings'] = "\n".join(slicer_lines)
         
         return data
 
-    def save_filament(self, data: Dict[str, Any], original_filename: str = None) -> None:
-        """Saves a filament profile to an XML file."""
+    def save_filament(self, data: Dict[str, Any], original_filename: str = None) -> Optional[str]:
+        """
+        Saves a filament profile to an XML file in fdm_material format.
+        
+        Args:
+            data: Dictionary containing the filament's data.
+            original_filename: Filename of the filament being updated.
+                If None, a new unique filename is generated.
+                
+        Returns:
+            The filename the filament was saved under.
+        """
         with self._lock:
             try:
-                root = ET.Element("Filament", {"xmlns": "http://www.prusa3d.com/filament/1.0"})
+                root = ET.Element("fdmmaterial", {
+                    "xmlns": FDM_NAMESPACE,
+                    "version": "1.3"
+                })
 
                 # Helper to create sub-elements
                 def create_sub_element(parent, tag, text):
@@ -435,30 +517,63 @@ class FilamentManager:
                     sub.text = str(text)
                     return sub
 
-                # Name section
-                name_elem = ET.SubElement(root, "name")
+                # Metadata / name section
+                metadata = ET.SubElement(root, "metadata")
+                name_elem = ET.SubElement(metadata, "name")
                 create_sub_element(name_elem, "brand", data.get('brand', ''))
                 create_sub_element(name_elem, "material", data.get('material', ''))
                 create_sub_element(name_elem, "color", data.get('color', ''))
-
-                # Description
-                create_sub_element(root, "description", data.get('description', ''))
+                create_sub_element(name_elem, "label", data.get('label') or 
+                                 f"{data.get('color', '')} {data.get('material', '')}".strip())
+                
+                if data.get('color_code'):
+                    create_sub_element(metadata, "color_code", data['color_code'])
+                create_sub_element(metadata, "description", data.get('description', ''))
+                if data.get('image'):
+                    create_sub_element(metadata, "image", data['image'])
+                if data.get('vendor'):
+                    create_sub_element(metadata, "vendor", data['vendor'])
 
                 # Properties
                 props = ET.SubElement(root, "properties")
-                create_sub_element(props, "diameter", data.get('diameter', ''))
+                create_sub_element(props, "diameter", data.get('diameter', '1.75'))
                 create_sub_element(props, "density", data.get('density', ''))
+                initial_qty = data.get('initial_quantity', data.get('initial_weight', ''))
+                create_sub_element(props, "weight", data.get('weight', initial_qty or ''))
 
                 # Usage
                 usage = ET.SubElement(root, "usage")
-                create_sub_element(usage, "initial_quantity", data.get('initial_quantity', ''))
-                create_sub_element(usage, "used_quantity", data.get('used_quantity', ''))
-                create_sub_element(usage, "cost_per_kg", data.get('cost_per_kg', ''))
-                create_sub_element(usage, "last_used", datetime.now().strftime("%Y-%m-%d %H:%M"))
+                create_sub_element(usage, "initial_quantity", initial_qty or '')
+                used_qty = data.get('used_quantity')
+                if used_qty is None and data.get('remaining_weight') is not None:
+                    used_qty = _to_float(initial_qty) - _to_float(data.get('remaining_weight'))
+                create_sub_element(usage, "used_quantity", used_qty if used_qty is not None else '')
+                create_sub_element(usage, "cost_per_kg", data.get('cost_per_kg', data.get('price', '')))
+                create_sub_element(usage, "last_used", data.get('last_used') or datetime.now().strftime("%Y-%m-%d %H:%M"))
+
+                # Extra fields go under <custom> so they round-trip cleanly
+                standard_keys = {
+                    'brand', 'material', 'color', 'label', 'color_code', 'description',
+                    'image', 'vendor', 'diameter', 'density', 'weight', 'initial_quantity',
+                    'initial_weight', 'remaining_weight', 'used_quantity', 'cost_per_kg',
+                    'price', 'last_used', 'slicer_settings', 'filename', 'path',
+                    'original_filename', 'settings'
+                }
+                custom = ET.SubElement(root, "custom")
+                for key, value in data.items():
+                    if key not in standard_keys and value not in (None, ''):
+                        field = ET.SubElement(custom, "field", name=str(key))
+                        field.text = str(value)
 
                 # Settings
-                if data.get('slicer_settings'):
-                    create_sub_element(root, "settings", data['slicer_settings'])
+                slicer = data.get('slicer_settings')
+                if slicer:
+                    settings = ET.SubElement(root, "settings")
+                    if isinstance(slicer, dict):
+                        for key, value in slicer.items():
+                            create_sub_element(settings, "setting", value).set('key', str(key))
+                    else:
+                        create_sub_element(settings, "note", slicer)
 
                 # Determine filename if not provided
                 if not original_filename:
@@ -475,54 +590,200 @@ class FilamentManager:
                     
                     # Ensure the filename is unique
                     counter = 1
-                    base = os.path.splitext(filename)[0]  # Remove any existing extension
+                    base = filename[:-len(".xml.fdm_material")]
                     while os.path.exists(os.path.join(FDM_DIR, filename)):
                         filename = f"{base}_{counter}.xml.fdm_material"
                         counter += 1
                 else:
-                    # Ensure the original filename has the correct extension
-                    if not original_filename.endswith('.xml.fdm_material'):
-                        base = os.path.splitext(original_filename)[0]
-                        filename = f"{base}.xml.fdm_material"
-                        
-                        # If the new filename already exists, add a counter
-                        counter = 1
-                        while os.path.exists(os.path.join(FDM_DIR, filename)):
-                            filename = f"{base}_{counter}.xml.fdm_material"
-                            counter += 1
-                    else:
-                        filename = original_filename
-                        
+                    filename = original_filename
+                    if not filename.endswith('.fdm_material') and not filename.endswith('.xml'):
+                        filename += '.xml.fdm_material'
+                    
                     # If we're overwriting, remove from cache
                     if filename in self.filament_cache:
                         del self.filament_cache[filename]
+                        self._cache_mtimes.pop(filename, None)
 
                 filepath = os.path.join(FDM_DIR, filename)
 
                 # Write to file
                 tree = ET.ElementTree(root)
-                ET.indent(tree, space="  ", level=0) # for pretty printing
+                ET.indent(tree, space="  ", level=0)  # for pretty printing
                 tree.write(filepath, encoding="utf-8", xml_declaration=True)
                 
                 # Update metadata
-                metadata = {
-                    'filename': filename,
-                    'path': filepath,
-                    'brand': data.get('brand', ''),
-                    'material': data.get('material', ''),
-                    'color': data.get('color', ''),
-                    'diameter': float(data.get('diameter', 1.75)),
-                    'last_modified': os.path.getmtime(filepath)
-                }
-                self.filament_metadata[filename] = metadata
-                self.search_index.index_filament(filename, metadata)
+                old = self.filament_metadata.get(filename)
+                if old:
+                    self.search_index.unindex_filament(filename, old)
+                metadata = self._parse_metadata(filepath, filename)
+                if metadata:
+                    self.filament_metadata[filename] = metadata
+                    self.search_index.index_filament(filename, metadata)
+                self._bump_version()
                 
                 self.logger.info(f"Successfully saved filament profile to {filepath}")
+                return filename
 
             except Exception as e:
                 ErrorLogger.log_error(e, {"context": "Error saving filament profile"})
                 # Optionally re-raise or handle it so the UI can be notified
                 raise
+
+    def batch_update(self, filenames: List[str], updates: Dict[str, Any]) -> Tuple[int, List[str]]:
+        """
+        Apply the same field updates to multiple filament files.
+        
+        Args:
+            filenames: List of filament filenames to update.
+            updates: Dictionary of field names to new values.
+            
+        Returns:
+            Tuple of (number of successfully updated files, list of failed filenames).
+        """
+        updated = 0
+        errors = []
+        for filename in filenames:
+            filepath = os.path.join(FDM_DIR, filename)
+            if not os.path.exists(filepath):
+                errors.append(filename)
+                continue
+            try:
+                tree = ET.parse(filepath)
+                root = tree.getroot()
+                self._apply_updates_to_xml(root, updates)
+                ET.indent(tree, space="  ", level=0)
+                tree.write(filepath, encoding="utf-8", xml_declaration=True)
+                
+                # Invalidate caches and refresh metadata
+                self.filament_cache.pop(filename, None)
+                self._cache_mtimes.pop(filename, None)
+                old = self.filament_metadata.get(filename)
+                if old:
+                    self.search_index.unindex_filament(filename, old)
+                metadata = self._parse_metadata(filepath, filename)
+                if metadata:
+                    self.filament_metadata[filename] = metadata
+                    self.search_index.index_filament(filename, metadata)
+                updated += 1
+            except Exception as e:
+                ErrorLogger.log_error(e, {"context": f"Error batch updating {filename}"})
+                errors.append(filename)
+        
+        if updated:
+            self._bump_version()
+        self.logger.info(f"Batch update: {updated} updated, {len(errors)} failed.")
+        return updated, errors
+    
+    def _apply_updates_to_xml(self, root: ET.Element, updates: Dict[str, Any]) -> None:
+        """
+        Apply field updates to a filament XML tree in place.
+        
+        Creates missing sections when needed. Updates are matched by local tag
+        name so both namespaced and plain documents are supported.
+        
+        Args:
+            root: Root element of the filament document.
+            updates: Field names mapped to their new values.
+        """
+        name_fields = {'brand', 'material', 'color', 'label'}
+        metadata_fields = {'color_code', 'description', 'image', 'vendor'}
+        properties_fields = {'diameter', 'density', 'weight'}
+        usage_fields = {'initial_quantity', 'used_quantity', 'cost_per_kg', 'last_used'}
+        
+        def ensure_section(path: List[str]) -> ET.Element:
+            node = root
+            for tag in path:
+                child = _find_child(node, tag)
+                if child is None:
+                    child = ET.SubElement(node, tag)
+                node = child
+            return node
+        
+        for key, value in updates.items():
+            if value is None:
+                continue
+            if key in name_fields:
+                parent = ensure_section(['metadata', 'name'])
+            elif key in metadata_fields:
+                parent = ensure_section(['metadata'])
+            elif key in properties_fields:
+                parent = ensure_section(['properties'])
+            elif key in usage_fields:
+                parent = ensure_section(['usage'])
+            else:
+                parent = ensure_section(['custom'])
+                for field in parent:
+                    if _local_name(field.tag) == 'field' and field.get('name') == key:
+                        field.text = str(value)
+                        break
+                else:
+                    field = ET.SubElement(parent, 'field', name=str(key))
+                    field.text = str(value)
+                continue
+            
+            elem = _find_child(parent, key)
+            if elem is None:
+                elem = ET.SubElement(parent, key)
+            elem.text = str(value)
+
+    def get_low_stock(self, threshold_pct: float = 20.0) -> Dict[str, Dict[str, Any]]:
+        """
+        Return filaments whose remaining quantity is below the threshold.
+        
+        Args:
+            threshold_pct: Percentage of the initial quantity below which a
+                filament is considered low stock (0-100).
+            
+        Returns:
+            Dictionary of {filename: metadata} for low-stock filaments.
+        """
+        low_stock = {}
+        for filename, meta in self.filament_metadata.items():
+            initial = _to_float(meta.get('initial_quantity'), 0.0)
+            remaining = _to_float(meta.get('remaining_quantity'), 0.0)
+            if initial > 0 and (remaining / initial * 100.0) < threshold_pct:
+                low_stock[filename] = meta
+        return low_stock
+
+    def get_file_bytes(self, filename: str) -> Optional[bytes]:
+        """Read the raw bytes of a filament file (used for undo snapshots)."""
+        filepath = os.path.join(FDM_DIR, filename)
+        try:
+            with open(filepath, 'rb') as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def restore_file(self, filename: str, content: bytes) -> bool:
+        """
+        Restore a filament file from raw bytes and refresh its metadata.
+        
+        Args:
+            filename: Name of the file to restore inside FDM_DIR.
+            content: Raw bytes to write.
+            
+        Returns:
+            True on success, False otherwise.
+        """
+        with self._lock:
+            filepath = os.path.join(FDM_DIR, filename)
+            try:
+                with open(filepath, 'wb') as f:
+                    f.write(content)
+                self.filament_cache.pop(filename, None)
+                self._cache_mtimes.pop(filename, None)
+                old = self.filament_metadata.get(filename)
+                if old:
+                    self.search_index.unindex_filament(filename, old)
+                metadata = self._parse_metadata(filepath, filename)
+                if metadata:
+                    self.filament_metadata[filename] = metadata
+                    self.search_index.index_filament(filename, metadata)
+                self._bump_version()
+                return True
+            except Exception as e:
+                ErrorLogger.log_error(e, {"context": f"Error restoring filament {filename}"})
+                return False
 
     def delete_filament(self, filename: str) -> bool:
         """Deletes a filament profile from the filesystem."""
@@ -531,11 +792,13 @@ class FilamentManager:
             if os.path.exists(filepath):
                 try:
                     os.remove(filepath)
-                    # Remove from metadata and cache
-                    if filename in self.filament_metadata:
-                        del self.filament_metadata[filename]
-                    if filename in self.filament_cache:
-                        del self.filament_cache[filename]
+                    # Remove from metadata, index and cache
+                    old = self.filament_metadata.pop(filename, None)
+                    if old:
+                        self.search_index.unindex_filament(filename, old)
+                    self.filament_cache.pop(filename, None)
+                    self._cache_mtimes.pop(filename, None)
+                    self._bump_version()
                     self.logger.info(f"Deleted filament file: {filepath}")
                     return True
                 except Exception as e:
@@ -555,7 +818,7 @@ class FilamentManager:
         with zipfile.ZipFile(target_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
             for root, _, files in os.walk(FDM_DIR):
                 for file in files:
-                    if file.lower().endswith('.xml'):
+                    if file.lower().endswith('.xml') or file.lower().endswith('.fdm_material'):
                         filepath = os.path.join(root, file)
                         zipf.write(filepath, os.path.basename(filepath))
         self.logger.info("Export completed successfully.")
@@ -568,4 +831,6 @@ class FilamentManager:
         
         with zipfile.ZipFile(source_path, 'r') as zipf:
             zipf.extractall(FDM_DIR)
+        self._load_metadata()
+        self._bump_version()
         self.logger.info("Import completed successfully. Files extracted to FDM directory.")

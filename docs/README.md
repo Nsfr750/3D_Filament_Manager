@@ -20,24 +20,29 @@ The 3D Filament Manager is a desktop application designed to help 3D printing en
 ## Installation
 
 ### Prerequisites
+
 - Python 3.9 or higher
 - pip (Python package manager)
+- ImageMagick (required by Wand for image processing)
 - Git (optional, for development)
 
 ### Installation Steps
 
 1. Clone the repository (or download the source code):
+
    ```bash
    git clone https://github.com/Nsfr750/3D_Filament_Manager.git
    cd 3D_Filament_Manager
    ```
 
 2. Install the required dependencies:
+
    ```bash
    pip install -r requirements.txt
    ```
 
 3. Run the application:
+
    ```bash
    python main.py
    ```
@@ -64,11 +69,16 @@ The 3D Filament Manager is a desktop application designed to help 3D printing en
 
 ## Features
 
+- **Qt-based UI**: Modern interface built with PySide6 (light/dark themes)
 - **Filament Management**: Add, edit, and remove filament entries
-- **Barcode Support**: Scan barcodes for quick filament identification
+- **Dashboard**: Usage statistics, price trends and low-stock alerts
+- **Undo/Redo**: Revert any add, edit, delete or batch operation
+- **Filament Images**: Attach images with lazy loading and drag & drop
+- **Barcode Support**: Scan and generate barcodes for quick identification
 - **Price Tracking**: Monitor filament costs and usage
-- **Multi-language Support**: Available in multiple languages
+- **Multi-language Support**: Available in English and Italian
 - **Backup & Restore**: Safeguard your data with automatic backups
+- **Batch Editing**: Update multiple filaments at once
 
 ## Troubleshooting
 
@@ -91,4 +101,4 @@ This project is licensed under the GPLv3 License - see the [LICENSE](LICENSE) fi
 
 ---
 
-© 2023 Nsfr750. All rights reserved.
+© 2023-2026 Tuxxle. All rights reserved.

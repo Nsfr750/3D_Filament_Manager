@@ -5,8 +5,11 @@ import logging
 import json
 from datetime import datetime
 from typing import Optional, Dict, Any
-import tkinter as tk
-from tkinter import messagebox
+
+try:
+    from PySide6.QtWidgets import QMessageBox
+except ImportError:  # PySide6 not available (e.g. headless environments)
+    QMessageBox = None
 
 class ErrorLogger:
     """
@@ -165,7 +168,7 @@ class ErrorLogger:
         - A button to copy the error information
         
         Args:
-            parent: The parent Tkinter window for the dialog
+            parent: The parent widget for the dialog
             error: The exception that was raised
             title: Title for the error dialog (default: "Error")
             context: Optional dictionary with additional context about the error
@@ -187,8 +190,9 @@ class ErrorLogger:
         
         full_message = f"{title}\n\n{details}\n\nError ID: {error_id}"
         
-        # Show messagebox
-        messagebox.showerror(title, full_message, parent=parent)
+        # Show message box (only when PySide6 is available)
+        if QMessageBox is not None:
+            QMessageBox.critical(parent, title, full_message)
 
 # Set up logging when module is imported
 # This ensures that any uncaught exceptions are properly logged

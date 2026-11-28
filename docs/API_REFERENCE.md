@@ -3,6 +3,7 @@
 This document provides detailed information about the 3D Filament Manager's API, including classes, methods, and their usage.
 
 ## Table of Contents
+
 1. [Core Classes](#core-classes)
    - [FilamentManagerApp](#filamentmanagerapp)
    - [FilamentManager](#filamentmanager)
@@ -19,19 +20,19 @@ The main application controller class that manages the application lifecycle and
 
 **Location**: `src/app.py`
 
-#### Key Methods
+#### FilamentManagerApp Methods
 
 ```python
-def __init__(self, root):
+def __init__(self, app):
     """
     Initialize the FilamentManager application.
-    
+
     Args:
-        root: The root Tkinter window.
+        app: The QApplication instance.
     """
 
 def run(self):
-    """Start the application main loop."""
+    """Start the Qt application event loop."""
 
 def _load_settings(self):
     """Load application settings from settings file."""
@@ -71,7 +72,7 @@ Handles all data operations related to filament management.
 
 **Location**: `src/data/filament_manager.py`
 
-#### Key Methods
+#### FilamentManager Methods
 
 ```python
 def __init__(self, data_file=None):
@@ -107,35 +108,38 @@ def get_all_filaments(self, filters=None):
 
 ### MainWindow
 
-The main application window class.
+The main application window class (`QMainWindow`).
 
 **Location**: `src/ui/main_window.py`
 
-#### Key Methods
+#### MainWindow Methods
 
 ```python
-def __init__(self, root, app):
+def __init__(self, parent, controller):
     """
     Initialize the main window.
-    
+
     Args:
-        root: The root Tkinter window
-        app: Reference to the main application
+        parent: The parent widget
+        controller: Reference to the FilamentManagerApp controller
     """
 
-def create_widgets(self):
+def setup_ui(self):
     """Create and arrange all UI elements."""
 
-def update_filament_list(self, filaments=None):
+def update_filament_list(self, filaments):
     """
     Update the filament list display.
-    
+
     Args:
-        filaments: List of filaments to display. If None, reloads all.
+        filaments: Mapping of filename to parsed filament data.
     """
 
-def on_filament_select(self, event):
-    """Handle filament selection event."""
+def get_selected_filenames(self):
+    """Return the filenames of the currently selected rows."""
+
+def set_status(self, message):
+    """Show a message in the status bar."""
 ```
 
 ## Data Models
@@ -147,6 +151,7 @@ Represents a single filament spool.
 **Location**: `src/data/models.py`
 
 #### Properties
+
 - `id`: Unique identifier
 - `material`: Material type (PLA, ABS, PETG, etc.)
 - `color`: Filament color
@@ -158,23 +163,58 @@ Represents a single filament spool.
 
 ## UI Components
 
+All UI components are built with PySide6 (Qt). Dialogs derive from `QDialog`.
+
 ### AddEditDialog
 
 Dialog for adding or editing filament entries.
 
 **Location**: `src/ui/dialogs/add_edit_dialog.py`
 
+### BatchEditDialog
+
+Dialog for applying a property change to multiple selected filaments.
+
+**Location**: `src/ui/dialogs/batch_edit_dialog.py`
+
+### SettingsDialog
+
+Dialog for application settings (language, theme, backups, low-stock threshold).
+
+**Location**: `src/ui/dialogs/settings_dialog.py`
+
+### BackupDialog
+
+Dialog for managing data backups (create, restore, delete, import).
+
+**Location**: `src/ui/dialogs/backup_dialog.py`
+
 ### BarcodeDialog
 
-Dialog for barcode scanning functionality.
+Dialog for barcode scanning and generation. Uses Wand (ImageMagick) for
+image decoding and python-barcode's SVGWriter rendered via QtSvg for
+generation — no PIL/Pillow involved.
 
 **Location**: `src/ui/dialogs/barcode_dialog.py`
 
 ### PriceTrackerDialog
 
-Dialog for tracking filament prices.
+Dialog for tracking filament prices (matplotlib with the QtAgg backend).
 
 **Location**: `src/ui/dialogs/price_tracker_dialog.py`
+
+### DashboardDialog
+
+Statistics dashboard with inventory summary, usage charts, price trends
+and the low-stock list (matplotlib with the QtAgg backend).
+
+**Location**: `src/ui/dashboard.py`
+
+### ImageDropLabel
+
+`QLabel` subclass providing native Qt drag & drop for filament images.
+
+**Location**: `src/ui/main_window.py`
 
 ## Utilities
 
@@ -190,9 +230,23 @@ Manages application error logging.
 
 **Location**: `src/utils/error_logger.py`
 
+### UndoManager
+
+Snapshot-based undo/redo stacks for add, edit, delete and batch operations.
+
+**Location**: `src/utils/undo_manager.py`
+
+### ImageManager
+
+Filament image loading and caching (lazy loading, mtime-aware LRU cache).
+Uses Wand (ImageMagick) for image processing — no PIL/Pillow.
+
+**Location**: `src/utils/image_manager.py`
+
 ### Config
 
-Application configuration and constants.
+Application configuration and constants, including the JSON settings file
+(`SETTINGS_FILE`) stored in the per-user config directory.
 
 **Location**: `src/config.py`
 
